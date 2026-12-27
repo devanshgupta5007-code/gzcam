@@ -18,6 +18,7 @@ Sister project for RViz2 + ROS 2: [rvizcam](https://github.com/devanshgupta5007-
   - Session & navigation: `open`, `close`, `status`, `list`, `reload`
   - Camera shots: `look`, `entity`, `orbit` (2x2 labeled contact sheet), `top`, `shot`, `spin` (360-deg GIF/MP4 turntable)
   - Live robotics & physics control: `follow` (tracks moving robots via `gz model`), `watch` (live anomaly detector for flips, floor drops, explosions, or stalls with auto-screenshot, `--auto-pause`, and `--auto-reset`), `pause`, `play`, `step`
+  - Place & publish points/goals/poses/markers: `marker` (native Gazebo 3D sphere/text markers via `/marker`, or `--clear`), `point` (ROS 2 `PointStamped` on `/clicked_point` + optional `--show` Gazebo marker), `goal` (`PoseStamped` on `/goal_pose`), `pose` (`PoseWithCovarianceStamped` on `/initialpose`)
   - Model inspection & regression: `preview` (`.urdf` / `.urdf.xacro` / model `.sdf`), `batch` (TOML/JSON viewpoint manifests), `diff` (3-panel `BEFORE | AFTER | DIFF HEATMAP`)
 - **Headless Docker/CI mode (`open --headless`)**: Launches `gz sim -s -r` with an injected camera sensor topic (`/gzcam/image`) so you can capture views without a display server.
 - **Portable launcher**: Calls `gz` directly by default, or wraps it via `--launcher` / `GZCAM_LAUNCHER` for Docker, Distrobox, or ROS 2 scripts.
@@ -30,7 +31,7 @@ Sister project for RViz2 + ROS 2: [rvizcam](https://github.com/devanshgupta5007-
 - **CI ready**: Returns exit code `1` when issues are found and supports `--json` output.
 
 ### `gzcam-mcp` & Agent Skill
-- Zero-extra-dependency stdio MCP server (`gzcam-mcp`) exposing `gzcheck_audit`, `gzcam_list`, `gzcam_open`, `gzcam_look`, `gzcam_orbit`, `gzcam_follow`, `gzcam_watch`, and `gzcam_close`.
+- Zero-extra-dependency stdio MCP server (`gzcam-mcp`) exposing `gzcheck_audit`, `gzcam_list`, `gzcam_open`, `gzcam_look`, `gzcam_orbit`, `gzcam_follow`, `gzcam_watch`, `gzcam_point`, `gzcam_goal`, `gzcam_pose`, `gzcam_marker`, and `gzcam_close`.
 - Drop-in agent skill at [`skill/SKILL.md`](skill/SKILL.md).
 
 ## Installation
@@ -90,6 +91,13 @@ gzcam diff before.png after.png --out diff.png
 
 # Reload after editing the SDF and restore the last camera pose
 gzcam reload
+
+# Place native 3D markers in Gazebo and publish ROS 2 points, goals, and poses
+gzcam marker 2.5 -1.0 0.5 --color cyan --label "WP1"
+gzcam point 2.5 -1.0 0.0 --frame map --show --label "WP1"
+gzcam goal 4.0 1.5 --yaw 90 --frame map --show
+gzcam pose 0.0 0.0 --yaw 0 --frame map
+gzcam marker --clear
 
 # Close cleanly
 gzcam close

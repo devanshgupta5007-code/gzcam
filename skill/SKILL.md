@@ -35,7 +35,15 @@ license: MIT
    gzcam top 0 0 --h 15 --out top.png
    ```
 
-4. **Watch live runs and auto-diagnose mistakes**:
+4. **Place 3D markers and publish ROS 2 points, goals, and poses**:
+   ```bash
+   gzcam marker 2.5 -1.0 0.5 --color cyan --label "WP1"
+   gzcam point 2.5 -1.0 0.0 --frame map --show --label "WP1"
+   gzcam goal 4.0 1.5 --yaw 90 --frame map --show
+   gzcam pose 0.0 0.0 --yaw 0 --frame map
+   ```
+
+5. **Watch live runs and auto-diagnose mistakes**:
    ```bash
    gzcam watch <robot_name> --duration 30 --auto-pause --stop-on-issue --json
    ```

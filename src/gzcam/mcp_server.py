@@ -123,6 +123,70 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "gzcam_point",
+        "description": "Publish a ROS 2 PointStamped (/clicked_point) and optionally drop a visible 3D marker in Gazebo.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "x": {"type": "number"},
+                "y": {"type": "number"},
+                "z": {"type": "number", "default": 0.0},
+                "frame": {"type": "string", "default": "map"},
+                "topic": {"type": "string", "default": "/clicked_point"},
+                "show": {"type": "boolean", "default": False},
+                "label": {"type": "string"},
+                "color": {"type": "string", "default": "red"},
+            },
+            "required": ["x", "y"],
+        },
+    },
+    {
+        "name": "gzcam_goal",
+        "description": "Publish a 2D Goal Pose (PoseStamped) on /goal_pose and optionally mark it in Gazebo.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "x": {"type": "number"},
+                "y": {"type": "number"},
+                "yaw": {"type": "number", "default": 0.0},
+                "frame": {"type": "string", "default": "map"},
+                "show": {"type": "boolean", "default": False},
+            },
+            "required": ["x", "y"],
+        },
+    },
+    {
+        "name": "gzcam_pose",
+        "description": "Publish a 2D Pose Estimate (PoseWithCovarianceStamped) on /initialpose.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "x": {"type": "number"},
+                "y": {"type": "number"},
+                "yaw": {"type": "number", "default": 0.0},
+                "frame": {"type": "string", "default": "map"},
+                "show": {"type": "boolean", "default": False},
+            },
+            "required": ["x", "y"],
+        },
+    },
+    {
+        "name": "gzcam_marker",
+        "description": "Place a native 3D sphere/label marker (or clear all markers) directly in Gazebo via /marker.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "x": {"type": "number", "default": 0.0},
+                "y": {"type": "number", "default": 0.0},
+                "z": {"type": "number", "default": 0.0},
+                "id": {"type": "integer", "default": 0},
+                "color": {"type": "string", "default": "red"},
+                "label": {"type": "string"},
+                "clear": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
         "name": "gzcam_close",
         "description": "Close the active persistent Gazebo session.",
         "inputSchema": {"type": "object", "properties": {}},
@@ -232,6 +296,57 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             argv.append("--auto-reset")
         if args.get("stop_on_issue", True):
             argv.append("--stop-on-issue")
+    elif name == "gzcam_point":
+        argv = [
+            "point",
+            str(args["x"]),
+            str(args["y"]),
+            str(args.get("z", 0.0)),
+            "--frame",
+            str(args.get("frame", "map")),
+            "--topic",
+            str(args.get("topic", "/clicked_point")),
+        ]
+        if args.get("show"):
+            argv.append("--show")
+        if args.get("label"):
+            argv.extend(["--label", str(args["label"])])
+        if args.get("color"):
+            argv.extend(["--color", str(args["color"])])
+    elif name == "gzcam_goal":
+        argv = [
+            "goal",
+            str(args["x"]),
+            str(args["y"]),
+            "--yaw",
+            str(args.get("yaw", 0.0)),
+            "--frame",
+            str(args.get("frame", "map")),
+        ]
+        if args.get("show"):
+            argv.append("--show")
+    elif name == "gzcam_pose":
+        argv = [
+            "pose",
+            str(args["x"]),
+            str(args["y"]),
+            "--yaw",
+            str(args.get("yaw", 0.0)),
+            "--frame",
+            str(args.get("frame", "map")),
+        ]
+        if args.get("show"):
+            argv.append("--show")
+    elif name == "gzcam_marker":
+        argv = ["marker", str(args.get("x", 0.0)), str(args.get("y", 0.0)), str(args.get("z", 0.0))]
+        if "id" in args:
+            argv.extend(["--id", str(args["id"])])
+        if args.get("color"):
+            argv.extend(["--color", str(args["color"])])
+        if args.get("label"):
+            argv.extend(["--label", str(args["label"])])
+        if args.get("clear"):
+            argv.append("--clear")
     elif name == "gzcam_close":
         argv = ["close"]
     else:

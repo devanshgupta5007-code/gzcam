@@ -20,6 +20,13 @@ from gzcam.config import (
     resolve_target,
 )
 from gzcam.geometry import parse_sdf_entities
+from gzcam.publish import (
+    COLOR_MAP,
+    publish_goal,
+    publish_initial_pose,
+    publish_marker,
+    publish_point,
+)
 from gzcam.session import (
     capture,
     close_session,
@@ -461,6 +468,87 @@ def cmd_diff(args: argparse.Namespace, cfg: GzcamConfig) -> int:
     return 0
 
 
+def _effective_launcher(args: argparse.Namespace, cfg: GzcamConfig) -> list[str] | None:
+    cli_l = _launcher_arg(args)
+    if cli_l is not None:
+        return cli_l
+    st = load_state()
+    return st.get("launcher") or cfg.launcher or None
+
+
+def cmd_point(args: argparse.Namespace, cfg: GzcamConfig) -> int:
+    st = load_state()
+    res = publish_point(
+        st,
+        args.x,
+        args.y,
+        args.z,
+        frame=args.frame,
+        topic=args.topic,
+        show_marker=args.show,
+        marker_id=args.id,
+        color=args.color,
+        scale=args.scale,
+        label=args.label,
+        launcher_override=_effective_launcher(args, cfg),
+    )
+    print(json.dumps(res, indent=2))
+    return 0
+
+
+def cmd_goal(args: argparse.Namespace, cfg: GzcamConfig) -> int:
+    st = load_state()
+    res = publish_goal(
+        st,
+        args.x,
+        args.y,
+        z=args.z,
+        yaw_deg=args.yaw,
+        frame=args.frame,
+        topic=args.topic,
+        show_marker=args.show,
+        color=args.color,
+        launcher_override=_effective_launcher(args, cfg),
+    )
+    print(json.dumps(res, indent=2))
+    return 0
+
+
+def cmd_pose(args: argparse.Namespace, cfg: GzcamConfig) -> int:
+    st = load_state()
+    res = publish_initial_pose(
+        st,
+        args.x,
+        args.y,
+        yaw_deg=args.yaw,
+        frame=args.frame,
+        topic=args.topic,
+        show_marker=args.show,
+        color=args.color,
+        launcher_override=_effective_launcher(args, cfg),
+    )
+    print(json.dumps(res, indent=2))
+    return 0
+
+
+def cmd_marker(args: argparse.Namespace, cfg: GzcamConfig) -> int:
+    st = load_state()
+    res = publish_marker(
+        st,
+        args.x,
+        args.y,
+        args.z,
+        marker_id=args.id,
+        scale=args.scale,
+        color=args.color,
+        label=args.label,
+        clear=args.clear,
+        launcher_override=_effective_launcher(args, cfg),
+    )
+    print(json.dumps(res, indent=2))
+    return 0
+
+
 def cmd_watch(args: argparse.Namespace, cfg: GzcamConfig) -> int:
     st = load_state()
     wcfg = WatchConfig(
@@ -689,6 +777,58 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--launcher", default=None, help="Wrapper command prefix for gz")
     p.add_argument("--no-crop", action="store_true", help="Disable sidebar cropping")
     p.set_defaults(fn=cmd_watch)
+
+    p = sub.add_parser(
+        "point",
+        help="Publish a ROS 2 PointStamped (/clicked_point) and optionally drop a Gazebo 3D marker",
+    )
+    p.add_argument("x", type=float)
+    p.add_argument("y", type=float)
+    p.add_argument("z", type=float, nargs="?", default=0.0)
+    p.add_argument("--frame", default="map", help="TF frame_id")
+    p.add_argument("--topic", default="/clicked_point", help="ROS 2 PointStamped topic")
+    p.add_argument("--show", action="store_true", help="Also place a visible 3D marker in Gazebo")
+    p.add_argument("--id", type=int, default=0, help="Gazebo marker ID")
+    p.add_argument("--color", default="red", help=f"Marker color ({', '.join(COLOR_MAP)} or r,g,b)")
+    p.add_argument("--scale", type=float, default=0.25, help="Marker size in meters")
+    p.add_argument("--label", default=None, help="Optional floating text label in Gazebo")
+    p.add_argument("--launcher", default=None, help="Wrapper command prefix for gz/ros2")
+    p.set_defaults(fn=cmd_point)
+
+    p = sub.add_parser("goal", help="Publish a 2D Goal Pose (PoseStamped) on /goal_pose")
+    p.add_argument("x", type=float)
+    p.add_argument("y", type=float)
+    p.add_argument("--z", type=float, default=0.0)
+    p.add_argument("--yaw", type=float, default=0.0, help="Goal yaw in degrees")
+    p.add_argument("--frame", default="map", help="TF frame_id")
+    p.add_argument("--topic", default="/goal_pose", help="ROS 2 PoseStamped topic")
+    p.add_argument("--show", action="store_true", help="Also drop a Gazebo 3D GOAL marker")
+    p.add_argument("--color", default="green", help="Marker color when --show is set")
+    p.add_argument("--launcher", default=None, help="Wrapper command prefix for gz/ros2")
+    p.set_defaults(fn=cmd_goal)
+
+    p = sub.add_parser("pose", help="Publish a 2D Pose Estimate (PoseWithCovarianceStamped) on /initialpose")
+    p.add_argument("x", type=float)
+    p.add_argument("y", type=float)
+    p.add_argument("--yaw", type=float, default=0.0, help="Initial pose yaw in degrees")
+    p.add_argument("--frame", default="map", help="TF frame_id")
+    p.add_argument("--topic", default="/initialpose", help="ROS 2 PoseWithCovarianceStamped topic")
+    p.add_argument("--show", action="store_true", help="Also drop a Gazebo 3D INIT marker")
+    p.add_argument("--color", default="cyan", help="Marker color when --show is set")
+    p.add_argument("--launcher", default=None, help="Wrapper command prefix for gz/ros2")
+    p.set_defaults(fn=cmd_pose)
+
+    p = sub.add_parser("marker", help="Place a native 3D sphere/text marker (or --clear all) in Gazebo")
+    p.add_argument("x", type=float, nargs="?", default=0.0)
+    p.add_argument("y", type=float, nargs="?", default=0.0)
+    p.add_argument("z", type=float, nargs="?", default=0.0)
+    p.add_argument("--id", type=int, default=0, help="Marker ID")
+    p.add_argument("--color", default="red", help=f"Marker color ({', '.join(COLOR_MAP)} or r,g,b)")
+    p.add_argument("--scale", type=float, default=0.25, help="Marker size in meters")
+    p.add_argument("--label", default=None, help="Optional floating text label")
+    p.add_argument("--clear", action="store_true", help="Clear all gzcam markers in Gazebo")
+    p.add_argument("--launcher", default=None, help="Wrapper command prefix for gz")
+    p.set_defaults(fn=cmd_marker)
 
     return ap
 
