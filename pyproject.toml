@@ -1,0 +1,59 @@
+[build-system]
+requires = ["hatchling>=1.21"]
+build-backend = "hatchling.build"
+
+[project]
+name = "gzcam"
+version = "0.1.0"
+description = "Portable interactive Gazebo camera CLI and static SDF world geometry auditor."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [
+    { name = "Devansh Gupta", email = "devanshgupta5007@gmail.com" },
+]
+keywords = ["gazebo", "robotics", "ros2", "sdf", "simulation", "cli"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering",
+]
+dependencies = [
+    "numpy>=1.24",
+    "pillow>=10.0",
+    "tomli>=2.0; python_version < '3.11'",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.5",
+]
+
+[project.scripts]
+gzcam = "gzcam.cli:main"
+gzcheck = "gzcam.check:main"
+
+[project.urls]
+Homepage = "https://github.com/devanshgupta5007/gzcam"
+Repository = "https://github.com/devanshgupta5007/gzcam"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/gzcam"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"

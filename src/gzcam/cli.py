@@ -1,0 +1,373 @@
+"""Command-line interface for gzcam."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import sys
+import time
+from pathlib import Path
+
+from gzcam import __version__
+from gzcam.backends import VALID_BACKENDS
+from gzcam.config import (
+    GzcamConfig,
+    get_shot_dir,
+    load_config,
+    parse_cmd_value,
+    resolve_target,
+)
+from gzcam.geometry import parse_sdf_entities
+from gzcam.session import (
+    capture,
+    close_session,
+    get_status,
+    load_state,
+    move_camera,
+    open_session,
+)
+
+
+def _resolve_entity(name: str, entities: dict[str, tuple[float, float, float]]) -> str:
+    if name in entities:
+        return name
+    matches = [k for k in entities if name.lower() in k.lower()]
+    if len(matches) == 1:
+        return matches[0]
+    if not matches:
+        sys.exit(f"gzcam: entity '{name}' not found in SDF world.")
+    sys.exit(f"gzcam: entity '{name}' is ambiguous. Matches: {', '.join(matches[:12])}")
+
+
+def _launcher_arg(args: argparse.Namespace) -> list[str] | None:
+    raw = getattr(args, "launcher", None)
+    return parse_cmd_value(raw) if raw is not None else None
+
+
+def _crop_flag(args: argparse.Namespace, cfg: GzcamConfig) -> bool:
+    if getattr(args, "no_crop", False):
+        return False
+    return cfg.crop_sidebar
+
+
+def cmd_open(args: argparse.Namespace, cfg: GzcamConfig) -> int:
+    st = open_session(
+        args.target,
+        cfg,
+        ws=args.ws,
+        launcher_override=_launcher_arg(args),
+        backend_override=args.backend,
+        cwd_override=args.cwd,
+        timeout=args.timeout,
+    )
+    print(
+        f"READY target={st['target']} partition={st['partition']} "
+        f"pid={st['pid']} win={st.get('win') or 'none'}"
+    )
+    return 0
+
+
+def cmd_close(args: argparse.Namespace, cfg: GzcamConfig) -> int:
+    close_session()
+    print("CLOSED")
+    return 0
+
+
+def cmd_status(args: argparse.Namespace, cfg: GzcamConfig) -> int:
+    print(json.dumps(get_status(), indent=2))
+    return 0
+
+
+def cmd_list(args: argparse.Namespace, cfg: GzcamConfig) -> int:
+    if args.target:
+        sdf, _ = resolve_target(args.target, cfg)
+    else:
+        st = load_state()
+        sdf = st.get("sdf")
+    if not sdf or not os.path.isfile(sdf):
+        sys.exit("gzcam: no active SDF world. Pass an SDF path or run 'gzcam open <world.sdf>'.")
+    ents = parse_sdf_entities(sdf)
+    for k, (x, y, z) in ents.items():
+        if not k.endswith("_vis") and not k.endswith("_col"):
+            print(f"{k:28s} ({x:7.2f}, {y:7.2f}, {z:6.2f})")
+    return 0
+
+
+def cmd_look(args: argparse.Namespace, cfg: GzcamConfig) -> int:
+    st = load_state()
+    move_camera(
+        st,
+        (args.x, args.y, args.z),
+        tuple(args.at),
+        settle_time=cfg.settle_time,
+        launcher_override=_launcher_arg(args),
+    )
+    p = capture(
+        st,
+        args.out,
+        backend_override=args.backend,
+        launcher_override=_launcher_arg(args),
+        crop_sidebar=_crop_flag(args, cfg),
+    )
+    print(p)
+    return 0
+
+
+def cmd_entity(args: argparse.Namespace, cfg: GzcamConfig) -> int:
+    st = load_state()
+    ents = parse_sdf_entities(st.get("sdf"))
+    resolved = _resolve_entity(args.name, ents)
+    ex, ey, ez = ents[resolved]
+    tz = ez + args.zoff
+    yr = math.radians(args.yaw)
+    er = math.radians(args.elev)
+    d_xy = args.dist * math.cos(er)
+    cam = (ex + d_xy * math.cos(yr), ey + d_xy * math.sin(yr), tz + args.dist * math.sin(er))
+    move_camera(
+        st,
+        cam,
+        (ex, ey, tz),
+        settle_time=cfg.settle_time,
+        launcher_override=_launcher_arg(args),
+    )
+    p = capture(
+        st,
+        args.out,
+        backend_override=args.backend,
+        launcher_override=_launcher_arg(args),
+        crop_sidebar=_crop_flag(args, cfg),
+    )
+    print(f"{p}  # entity={resolved} at ({ex:.2f},{ey:.2f},{ez:.2f})")
+    return 0
+
+
+def cmd_orbit(args: argparse.Namespace, cfg: GzcamConfig) -> int:
+    from PIL import Image, ImageDraw
+
+    st = load_state()
+    ents = parse_sdf_entities(st.get("sdf"))
+    resolved = _resolve_entity(args.name, ents)
+    ex, ey, ez = ents[resolved]
+    tz = ez + args.zoff
+    er = math.radians(args.elev)
+    d_xy = args.dist * math.cos(er)
+
+    tiles = []
+    for yaw_deg in (0, 90, 180, 270):
+        yr = math.radians(yaw_deg)
+        cam = (ex + d_xy * math.cos(yr), ey + d_xy * math.sin(yr), tz + args.dist * math.sin(er))
+        move_camera(
+            st,
+            cam,
+            (ex, ey, tz),
+            settle_time=cfg.settle_time,
+            launcher_override=_launcher_arg(args),
+        )
+        p = capture(
+            st,
+            backend_override=args.backend,
+            launcher_override=_launcher_arg(args),
+            crop_sidebar=_crop_flag(args, cfg),
+        )
+        with Image.open(p) as raw_im:
+            im = raw_im.convert("RGB").resize((640, 420), Image.Resampling.LANCZOS)
+        draw = ImageDraw.Draw(im)
+        label = f"{resolved}  yaw={yaw_deg} deg"
+        box_w = max(210, 8 * len(label) + 16)
+        draw.rectangle((0, 0, box_w, 28), fill=(18, 22, 28))
+        draw.text((10, 7), label, fill=(245, 245, 245))
+        tiles.append(im)
+
+    sheet = Image.new("RGB", (1280, 840))
+    for i, im in enumerate(tiles):
+        sheet.paste(im, ((i % 2) * 640, (i // 2) * 420))
+
+    shot_dir = get_shot_dir()
+    shot_dir.mkdir(parents=True, exist_ok=True)
+    outp = args.out or str(shot_dir / f"orbit_{resolved}_{int(time.time())}.png")
+    Path(outp).parent.mkdir(parents=True, exist_ok=True)
+    sheet.save(outp)
+    print(outp)
+    return 0
+
+
+def cmd_top(args: argparse.Namespace, cfg: GzcamConfig) -> int:
+    st = load_state()
+    move_camera(
+        st,
+        (args.x, args.y - 0.15, args.h),
+        (args.x, args.y, args.z),
+        settle_time=cfg.settle_time,
+        launcher_override=_launcher_arg(args),
+    )
+    p = capture(
+        st,
+        args.out,
+        backend_override=args.backend,
+        launcher_override=_launcher_arg(args),
+        crop_sidebar=_crop_flag(args, cfg),
+    )
+    print(p)
+    return 0
+
+
+def cmd_shot(args: argparse.Namespace, cfg: GzcamConfig) -> int:
+    st = load_state()
+    p = capture(
+        st,
+        args.out,
+        backend_override=args.backend,
+        launcher_override=_launcher_arg(args),
+        crop_sidebar=_crop_flag(args, cfg),
+    )
+    print(p)
+    return 0
+
+
+def cmd_reload(args: argparse.Namespace, cfg: GzcamConfig) -> int:
+    st = load_state()
+    target = st.get("target") or st.get("sdf")
+    if not target:
+        sys.exit("gzcam: no previous session to reload.")
+    last_cam = st.get("last_cam")
+    last_tgt = st.get("last_tgt")
+    ws = int(st["ws"]) if st.get("ws") is not None else None
+    launcher = _launcher_arg(args) or st.get("launcher")
+    backend = args.backend or st.get("backend")
+
+    st2 = open_session(
+        target,
+        cfg,
+        ws=ws,
+        launcher_override=launcher,
+        backend_override=backend,
+        cwd_override=st.get("cwd"),
+    )
+    if last_cam and last_tgt:
+        move_camera(
+            st2,
+            tuple(last_cam),
+            tuple(last_tgt),
+            settle_time=cfg.settle_time,
+            launcher_override=launcher,
+        )
+        p = capture(
+            st2,
+            args.out,
+            backend_override=backend,
+            launcher_override=launcher,
+            crop_sidebar=_crop_flag(args, cfg),
+        )
+        print(p)
+    else:
+        print(f"RELOADED target={target} partition={st2['partition']}")
+    return 0
+
+
+def _add_capture_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--out", help="Output PNG file path")
+    parser.add_argument(
+        "--backend",
+        choices=VALID_BACKENDS,
+        default=None,
+        help="Screenshot backend override",
+    )
+    parser.add_argument(
+        "--launcher",
+        default=None,
+        help="Command wrapper prefix for invoking gz (e.g. 'distrobox enter ros2 --')",
+    )
+    parser.add_argument(
+        "--no-crop",
+        action="store_true",
+        help="Disable Gazebo sidebar cropping on window-capture backends",
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog="gzcam",
+        description="Persistent interactive Gazebo camera CLI for visual world inspection.",
+    )
+    ap.add_argument("--version", action="version", version=f"gzcam {__version__}")
+    ap.add_argument("--config", help="Path to custom config.toml")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("open", help="Start a persistent Gazebo session for an SDF world or profile")
+    p.add_argument("target", help="Path to .sdf file or profile name from config.toml")
+    p.add_argument("--ws", type=int, default=None, help="Optional Hyprland workspace number")
+    p.add_argument("--launcher", default=None, help="Wrapper command prefix for gz")
+    p.add_argument("--backend", choices=VALID_BACKENDS, default=None, help="Screenshot backend")
+    p.add_argument("--cwd", default=None, help="Working directory for Gazebo process")
+    p.add_argument("--timeout", type=float, default=35.0, help="Startup timeout in seconds")
+    p.set_defaults(fn=cmd_open)
+
+    p = sub.add_parser("close", help="Close the active Gazebo session")
+    p.set_defaults(fn=cmd_close)
+
+    p = sub.add_parser("status", help="Show active session status as JSON")
+    p.set_defaults(fn=cmd_status)
+
+    p = sub.add_parser("list", help="List named models and poses from the active or given SDF")
+    p.add_argument("target", nargs="?", default=None, help="Optional SDF path or profile name")
+    p.set_defaults(fn=cmd_list)
+
+    p = sub.add_parser("look", help="Move camera to (X, Y, Z) looking at --at TX TY TZ")
+    p.add_argument("x", type=float)
+    p.add_argument("y", type=float)
+    p.add_argument("z", type=float)
+    p.add_argument("--at", nargs=3, type=float, required=True, metavar=("TX", "TY", "TZ"))
+    _add_capture_flags(p)
+    p.set_defaults(fn=cmd_look)
+
+    p = sub.add_parser("entity", help="Frame any model/entity by name from a chosen angle")
+    p.add_argument("name", help="Entity name or unique substring")
+    p.add_argument("--dist", type=float, default=2.8, help="Camera distance in meters")
+    p.add_argument("--yaw", type=float, default=35.0, help="Azimuth angle in degrees")
+    p.add_argument("--elev", type=float, default=22.0, help="Elevation angle in degrees")
+    p.add_argument("--zoff", type=float, default=0.55, help="Vertical target offset in meters")
+    _add_capture_flags(p)
+    p.set_defaults(fn=cmd_entity)
+
+    p = sub.add_parser("orbit", help="Capture 4-angle (0/90/180/270 deg) 2x2 contact sheet")
+    p.add_argument("name", help="Entity name or unique substring")
+    p.add_argument("--dist", type=float, default=2.8, help="Camera distance in meters")
+    p.add_argument("--elev", type=float, default=22.0, help="Elevation angle in degrees")
+    p.add_argument("--zoff", type=float, default=0.55, help="Vertical target offset in meters")
+    _add_capture_flags(p)
+    p.set_defaults(fn=cmd_orbit)
+
+    p = sub.add_parser("top", help="Top-down view centered at (X, Y) from height H")
+    p.add_argument("x", type=float)
+    p.add_argument("y", type=float)
+    p.add_argument("--h", type=float, default=14.0, help="Camera height Z in meters")
+    p.add_argument("--z", type=float, default=0.0, help="Target Z in meters")
+    _add_capture_flags(p)
+    p.set_defaults(fn=cmd_top)
+
+    p = sub.add_parser("shot", help="Capture current view without moving camera")
+    _add_capture_flags(p)
+    p.set_defaults(fn=cmd_shot)
+
+    p = sub.add_parser("reload", help="Restart current world and restore last camera pose")
+    _add_capture_flags(p)
+    p.set_defaults(fn=cmd_reload)
+
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    cfg = load_config(Path(args.config).expanduser() if args.config else None)
+    try:
+        return int(args.fn(args, cfg) or 0)
+    except (FileNotFoundError, RuntimeError, TimeoutError, ValueError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
