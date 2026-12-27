@@ -4,6 +4,8 @@ Portable interactive Gazebo camera CLI (`gzcam`), static SDF world geometry audi
 
 Built for inspecting Gazebo worlds and URDF/Xacro models from the terminal, scripting repeatable multi-angle contact sheets and turntables, catching SDF bugs in CI, and giving AI coding agents eyes into Gazebo.
 
+Sister project for RViz2 + ROS 2: [rvizcam](https://github.com/devanshgupta5007-code/rvizcam).
+
 ![gzcam 4-angle orbit contact sheet](docs/orbit_demo.png)
 
 *Example 4-angle `gzcam orbit` contact sheet captured via Gazebo's built-in `/gui/screenshot` service.*
