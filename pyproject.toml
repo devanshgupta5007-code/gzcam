@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "gzcam"
-version = "0.2.0"
+version = "0.3.0"
 description = "Portable interactive Gazebo camera CLI and static SDF world geometry auditor."
 readme = "README.md"
 license = { file = "LICENSE" }

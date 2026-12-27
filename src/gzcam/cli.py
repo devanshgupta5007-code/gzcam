@@ -32,6 +32,7 @@ from gzcam.session import (
 )
 from gzcam.urdf import build_preview_world
 from gzcam.visual import load_batch_spec, render_diff, stitch_turntable
+from gzcam.watch import WatchConfig, watch_entity
 
 
 def _resolve_entity(name: str, entities: dict[str, tuple[float, float, float]]) -> str:
@@ -460,6 +461,55 @@ def cmd_diff(args: argparse.Namespace, cfg: GzcamConfig) -> int:
     return 0
 
 
+def cmd_watch(args: argparse.Namespace, cfg: GzcamConfig) -> int:
+    st = load_state()
+    wcfg = WatchConfig(
+        interval=args.interval,
+        duration=args.duration,
+        max_tilt_deg=args.max_tilt,
+        min_z=args.min_z,
+        max_jump=args.max_jump,
+        stall_seconds=args.stall_sec,
+        auto_pause=args.auto_pause,
+        auto_reset=args.auto_reset,
+        stop_on_issue=args.stop_on_issue,
+        capture_shots=not args.no_shots,
+        dist=args.dist,
+        yaw=args.yaw,
+        elev=args.elev,
+        zoff=args.zoff,
+    )
+    report = watch_entity(
+        st,
+        args.name,
+        cfg,
+        wcfg,
+        out_dir=args.out_dir,
+        backend_override=args.backend,
+        launcher_override=_launcher_arg(args),
+        crop_sidebar=_crop_flag(args, cfg),
+    )
+    if args.as_json:
+        print(json.dumps(report.to_dict(), indent=2))
+    else:
+        status = "CLEAN" if report.clean else f"{len(report.events)} ANOMALY(S)"
+        print(
+            f"WATCH entity={report.entity} samples={report.samples} "
+            f"duration={report.duration_s:.1f}s status={status}"
+        )
+        for ev in report.events:
+            extra = []
+            if ev.action_taken:
+                extra.append(f"action={ev.action_taken}")
+            if ev.screenshot:
+                extra.append(f"shot={ev.screenshot}")
+            suffix = f" ({', '.join(extra)})" if extra else ""
+            print(f"  [{ev.elapsed_s:5.1f}s] [{ev.kind}] {ev.message}{suffix}")
+        if report.report_path:
+            print(f"Report: {report.report_path}")
+    return 0 if report.clean else 1
+
+
 def _add_capture_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--out", help="Output PNG file path")
     parser.add_argument(
@@ -613,6 +663,32 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", required=True, help="Output comparison PNG path")
     p.add_argument("--amplify", type=float, default=4.0, help="Heatmap amplification factor")
     p.set_defaults(fn=cmd_diff)
+
+    p = sub.add_parser(
+        "watch",
+        help="Monitor a live entity for flips, floor drops, explosions, or stalls with auto-capture and recovery",
+    )
+    p.add_argument("name", help="Live model name to monitor")
+    p.add_argument("--duration", type=float, default=30.0, help="Seconds to watch (0 = until Ctrl-C)")
+    p.add_argument("--interval", type=float, default=1.0, help="Polling interval in seconds")
+    p.add_argument("--max-tilt", type=float, default=60.0, help="Flip threshold in degrees (roll/pitch)")
+    p.add_argument("--min-z", type=float, default=-0.5, help="Minimum allowed Z height in meters")
+    p.add_argument("--max-jump", type=float, default=5.0, help="Max allowed meters moved per sample")
+    p.add_argument("--stall-sec", type=float, default=0.0, help="Flag STALLED if stationary for N seconds (0=off)")
+    p.add_argument("--auto-pause", action="store_true", help="Pause simulation on anomaly")
+    p.add_argument("--auto-reset", action="store_true", help="Teleport entity upright to last safe pose on anomaly")
+    p.add_argument("--stop-on-issue", action="store_true", help="Stop watching on first detected anomaly")
+    p.add_argument("--no-shots", action="store_true", help="Disable incident screenshot capture")
+    p.add_argument("--out-dir", default=None, help="Directory for incident shots and watch_report.json")
+    p.add_argument("--json", action="store_true", dest="as_json", help="Print watch report as JSON")
+    p.add_argument("--dist", type=float, default=2.8, help="Incident camera distance in meters")
+    p.add_argument("--yaw", type=float, default=35.0, help="Incident camera azimuth in degrees")
+    p.add_argument("--elev", type=float, default=22.0, help="Incident camera elevation in degrees")
+    p.add_argument("--zoff", type=float, default=0.55, help="Incident camera vertical offset in meters")
+    p.add_argument("--backend", choices=VALID_BACKENDS, default=None, help="Screenshot backend")
+    p.add_argument("--launcher", default=None, help="Wrapper command prefix for gz")
+    p.add_argument("--no-crop", action="store_true", help="Disable sidebar cropping")
+    p.set_defaults(fn=cmd_watch)
 
     return ap
 

@@ -35,10 +35,16 @@ license: MIT
    gzcam top 0 0 --h 15 --out top.png
    ```
 
-4. **Iterate and visually diff**:
+4. **Watch live runs and auto-diagnose mistakes**:
+   ```bash
+   gzcam watch <robot_name> --duration 30 --auto-pause --stop-on-issue --json
+   ```
+   Inspect any captured incident screenshot, edit the SDF/URDF/controller, re-run `gzcheck`, call `gzcam reload`, and re-run `gzcam watch` until clean.
+
+5. **Iterate and visually diff**:
    After editing the SDF, run `gzcam reload --out after.png` and `gzcam diff before.png after.png --out diff.png`.
 
-5. **Close cleanly when done**:
+6. **Close cleanly when done**:
    ```bash
    gzcam close
    ```

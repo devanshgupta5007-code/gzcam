@@ -15,7 +15,7 @@ Built for inspecting Gazebo worlds and URDF/Xacro models from the terminal, scri
 - **Full command set**:
   - Session & navigation: `open`, `close`, `status`, `list`, `reload`
   - Camera shots: `look`, `entity`, `orbit` (2x2 labeled contact sheet), `top`, `shot`, `spin` (360-deg GIF/MP4 turntable)
-  - Live robotics & physics control: `follow` (tracks moving robots via `gz model`), `pause`, `play`, `step`
+  - Live robotics & physics control: `follow` (tracks moving robots via `gz model`), `watch` (live anomaly detector for flips, floor drops, explosions, or stalls with auto-screenshot, `--auto-pause`, and `--auto-reset`), `pause`, `play`, `step`
   - Model inspection & regression: `preview` (`.urdf` / `.urdf.xacro` / model `.sdf`), `batch` (TOML/JSON viewpoint manifests), `diff` (3-panel `BEFORE | AFTER | DIFF HEATMAP`)
 - **Headless Docker/CI mode (`open --headless`)**: Launches `gz sim -s -r` with an injected camera sensor topic (`/gzcam/image`) so you can capture views without a display server.
 - **Portable launcher**: Calls `gz` directly by default, or wraps it via `--launcher` / `GZCAM_LAUNCHER` for Docker, Distrobox, or ROS 2 scripts.
@@ -28,7 +28,7 @@ Built for inspecting Gazebo worlds and URDF/Xacro models from the terminal, scri
 - **CI ready**: Returns exit code `1` when issues are found and supports `--json` output.
 
 ### `gzcam-mcp` & Agent Skill
-- Zero-extra-dependency stdio MCP server (`gzcam-mcp`) exposing `gzcheck_audit`, `gzcam_list`, `gzcam_open`, `gzcam_look`, `gzcam_orbit`, `gzcam_follow`, and `gzcam_close`.
+- Zero-extra-dependency stdio MCP server (`gzcam-mcp`) exposing `gzcheck_audit`, `gzcam_list`, `gzcam_open`, `gzcam_look`, `gzcam_orbit`, `gzcam_follow`, `gzcam_watch`, and `gzcam_close`.
 - Drop-in agent skill at [`skill/SKILL.md`](skill/SKILL.md).
 
 ## Installation
@@ -75,6 +75,9 @@ gzcam spin target_crate --steps 16 --fps 8 --out turntable.gif
 # Track a moving robot in real time, or step physics
 gzcam follow rover --dist 2.5 --out rover.png
 gzcam pause && gzcam step 50 && gzcam play
+
+# Watch a live run for flips, floor drops, physics explosions, or stalls
+gzcam watch rover --duration 60 --auto-pause --auto-reset --out-dir watch_logs/
 
 # Preview any URDF or Xacro robot in one command
 gzcam preview robot.urdf.xacro --out robot_orbit.png

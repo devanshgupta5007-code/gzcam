@@ -104,6 +104,25 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "gzcam_watch",
+        "description": "Monitor a live Gazebo robot/model for flips, floor drops, physics explosions, or stalls, capturing incident screenshots and returning a JSON report.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "duration": {"type": "number", "default": 15.0},
+                "interval": {"type": "number", "default": 1.0},
+                "max_tilt": {"type": "number", "default": 60.0},
+                "min_z": {"type": "number", "default": -0.5},
+                "stall_sec": {"type": "number", "default": 0.0},
+                "auto_pause": {"type": "boolean", "default": True},
+                "auto_reset": {"type": "boolean", "default": False},
+                "stop_on_issue": {"type": "boolean", "default": True},
+            },
+            "required": ["name"],
+        },
+    },
+    {
         "name": "gzcam_close",
         "description": "Close the active persistent Gazebo session.",
         "inputSchema": {"type": "object", "properties": {}},
@@ -191,6 +210,28 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         ]
         if args.get("out"):
             argv.extend(["--out", str(args["out"])])
+    elif name == "gzcam_watch":
+        argv = [
+            "watch",
+            str(args["name"]),
+            "--duration",
+            str(args.get("duration", 15.0)),
+            "--interval",
+            str(args.get("interval", 1.0)),
+            "--max-tilt",
+            str(args.get("max_tilt", 60.0)),
+            "--min-z",
+            str(args.get("min_z", -0.5)),
+            "--stall-sec",
+            str(args.get("stall_sec", 0.0)),
+            "--json",
+        ]
+        if args.get("auto_pause", True):
+            argv.append("--auto-pause")
+        if args.get("auto_reset", False):
+            argv.append("--auto-reset")
+        if args.get("stop_on_issue", True):
+            argv.append("--stop-on-issue")
     elif name == "gzcam_close":
         argv = ["close"]
     else:

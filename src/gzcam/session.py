@@ -22,7 +22,7 @@ from gzcam.backends import (
     switch_workspace,
 )
 from gzcam.config import GzcamConfig, get_shot_dir, get_state_file, resolve_target
-from gzcam.geometry import look_at_quat
+from gzcam.geometry import Pose6, look_at_quat
 
 HEADLESS_SENSOR_MODEL = "__gzcam_sensor__"
 HEADLESS_IMAGE_TOPIC = "/gzcam/image"
@@ -139,13 +139,27 @@ def inject_headless_camera(sdf_path: str | Path, out_path: str | Path) -> Path:
     return dest
 
 
-def get_live_entity_pose(
+def _euler_to_quat(roll: float, pitch: float, yaw: float) -> tuple[float, float, float, float]:
+    import math
+
+    cr, sr = math.cos(roll * 0.5), math.sin(roll * 0.5)
+    cp, sp = math.cos(pitch * 0.5), math.sin(pitch * 0.5)
+    cy, sy = math.cos(yaw * 0.5), math.sin(yaw * 0.5)
+    return (
+        sr * cp * cy - cr * sp * sy,
+        cr * sp * cy + sr * cp * sy,
+        cr * cp * sy - sr * sp * cy,
+        cr * cp * cy + sr * sp * sy,
+    )
+
+
+def get_live_entity_pose6(
     state: dict[str, Any],
     entity_name: str,
     *,
     launcher_override: list[str] | None = None,
-) -> tuple[float, float, float] | None:
-    """Query the live world position (x, y, z) of a model via `gz model -m <name> -p`."""
+) -> Pose6 | None:
+    """Query live 6-DOF pose (x, y, z, roll, pitch, yaw) via `gz model -m <name> -p`."""
     launcher = launcher_override if launcher_override is not None else state.get("launcher") or []
     cmd = build_gz_cmd(launcher, "model", "-m", entity_name, "-p")
     env = os.environ.copy()
@@ -163,16 +177,79 @@ def get_live_entity_pose(
     except (subprocess.SubprocessError, OSError):
         return None
 
-    # `gz model -m <name> -p` prints a line like: [1.23 -4.56 0.78]
-    m = re.search(
-        r"\[\s*([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)\s+"
-        r"([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)\s+"
-        r"([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)\s*\]",
-        out,
+    vec_re = re.compile(
+        r"\[\s*([-+]?(?:\d*\.?\d+(?:[eE][-+]?\d+)?|nan|inf))\s+"
+        r"([-+]?(?:\d*\.?\d+(?:[eE][-+]?\d+)?|nan|inf))\s+"
+        r"([-+]?(?:\d*\.?\d+(?:[eE][-+]?\d+)?|nan|inf))\s*\]",
+        re.IGNORECASE,
     )
-    if not m:
+    matches = vec_re.findall(out)
+    if not matches:
         return None
-    return (float(m.group(1)), float(m.group(2)), float(m.group(3)))
+    x, y, z = (float(v) for v in matches[0])
+    if len(matches) >= 2:
+        r, p, yaw = (float(v) for v in matches[1])
+    else:
+        r, p, yaw = 0.0, 0.0, 0.0
+    return (x, y, z, r, p, yaw)
+
+
+def get_live_entity_pose(
+    state: dict[str, Any],
+    entity_name: str,
+    *,
+    launcher_override: list[str] | None = None,
+) -> tuple[float, float, float] | None:
+    """Query the live world position (x, y, z) of a model via `gz model -m <name> -p`."""
+    pose6 = get_live_entity_pose6(state, entity_name, launcher_override=launcher_override)
+    if pose6 is None:
+        return None
+    return (pose6[0], pose6[1], pose6[2])
+
+
+def set_entity_pose(
+    state: dict[str, Any],
+    entity_name: str,
+    pose: Pose6,
+    *,
+    launcher_override: list[str] | None = None,
+) -> bool:
+    """Teleport a model to `pose` via `/world/<name>/set_pose`."""
+    world_name = state.get("world_name") or get_world_name(state.get("sdf"))
+    qx, qy, qz, qw = _euler_to_quat(pose[3], pose[4], pose[5])
+    req = (
+        f'name: "{entity_name}", '
+        f"position: {{x: {pose[0]:.4f}, y: {pose[1]:.4f}, z: {pose[2]:.4f}}}, "
+        f"orientation: {{x: {qx:.5f}, y: {qy:.5f}, z: {qz:.5f}, w: {qw:.5f}}}"
+    )
+    launcher = launcher_override if launcher_override is not None else state.get("launcher") or []
+    cmd = build_gz_cmd(
+        launcher,
+        "service",
+        "-s",
+        f"/world/{world_name}/set_pose",
+        "--reqtype",
+        "gz.msgs.Pose",
+        "--reptype",
+        "gz.msgs.Boolean",
+        "--timeout",
+        "3000",
+        "--req",
+        req,
+    )
+    env = os.environ.copy()
+    if state.get("partition"):
+        env["GZ_PARTITION"] = str(state["partition"])
+    proc = subprocess.run(
+        cmd,
+        env=env,
+        cwd=state.get("cwd") or None,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=8.0,
+    )
+    return proc.returncode == 0 and "true" in (proc.stdout or "").lower()
 
 
 def control_world(
