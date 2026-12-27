@@ -44,8 +44,8 @@ gzcam = "gzcam.cli:main"
 gzcheck = "gzcam.check:main"
 
 [project.urls]
-Homepage = "https://github.com/devanshgupta5007/gzcam"
-Repository = "https://github.com/devanshgupta5007/gzcam"
+Homepage = "https://github.com/devanshgupta5007-code/gzcam"
+Repository = "https://github.com/devanshgupta5007-code/gzcam"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/gzcam"]
