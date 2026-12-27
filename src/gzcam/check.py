@@ -205,10 +205,125 @@ def _check_missing_textures(root: ET.Element, base_dir: Path, issues: list[Issue
             issues.append(Issue("MISSING_TEX", f"Missing heightmap URI: {uri}"))
 
 
+def _check_missing_meshes(root: ET.Element, base_dir: Path, issues: list[Issue]) -> None:
+    """Flag missing local mesh files referenced by <mesh><uri>."""
+    seen: set[str] = set()
+    for el in root.findall(".//mesh/uri"):
+        uri = (el.text or "").strip()
+        if not uri or uri in seen or uri.startswith(("http://", "https://", "package://")):
+            continue
+        resolved = resolve_uri_path(uri, base_dir=base_dir)
+        if resolved is None:
+            if uri.startswith("model://"):
+                seen.add(uri)
+                issues.append(Issue("MISSING_MESH", f"Unresolved mesh URI: {uri}"))
+            continue
+        if not resolved.exists():
+            seen.add(uri)
+            issues.append(Issue("MISSING_MESH", f"Missing mesh file: {resolved}"))
+
+
+def _check_duplicate_names(world: ET.Element, issues: list[Issue]) -> None:
+    """Flag duplicate top-level model or include names inside the same world."""
+    seen: set[str] = set()
+    for tag in ("model", "include"):
+        for el in world.findall(tag):
+            name = el.attrib.get("name") or (el.findtext("name") or "").strip()
+            if not name:
+                continue
+            if name in seen:
+                issues.append(Issue("DUPLICATE_NAME", f"Duplicate world entity name: '{name}'"))
+            else:
+                seen.add(name)
+
+
+def _check_inertials(world: ET.Element, issues: list[Issue]) -> None:
+    """Validate <inertial> blocks on non-static models for physics stability."""
+    for model in world.findall("model"):
+        mname = model.attrib.get("name", "<unnamed>")
+        is_static = (model.findtext("static") or "").strip().lower() in ("1", "true")
+        if is_static:
+            continue
+        for link in model.findall("link"):
+            lname = link.attrib.get("name", "<link>")
+            inertial = link.find("inertial")
+            if inertial is None:
+                continue
+            mass_txt = inertial.findtext("mass")
+            if mass_txt is not None:
+                try:
+                    mass = float(mass_txt.strip())
+                except ValueError:
+                    issues.append(Issue("BAD_INERTIA", f"{mname}/{lname}: non-numeric mass '{mass_txt}'"))
+                    continue
+                if mass <= 0.0:
+                    issues.append(Issue("BAD_INERTIA", f"{mname}/{lname}: mass must be > 0 (got {mass})"))
+
+            inertia = inertial.find("inertia")
+            if inertia is None:
+                continue
+            try:
+                ixx = float(inertia.findtext("ixx") or 0.0)
+                iyy = float(inertia.findtext("iyy") or 0.0)
+                izz = float(inertia.findtext("izz") or 0.0)
+                ixy = float(inertia.findtext("ixy") or 0.0)
+                ixz = float(inertia.findtext("ixz") or 0.0)
+                iyz = float(inertia.findtext("iyz") or 0.0)
+            except ValueError:
+                issues.append(Issue("BAD_INERTIA", f"{mname}/{lname}: non-numeric inertia tensor"))
+                continue
+
+            # Sylvester's criterion for symmetric 3x3 positive-definite matrix
+            d1 = ixx
+            d2 = ixx * iyy - ixy * ixy
+            d3 = (
+                ixx * (iyy * izz - iyz * iyz)
+                - ixy * (ixy * izz - iyz * ixz)
+                + ixz * (ixy * iyz - iyy * ixz)
+            )
+            if d1 <= 0.0 or iyy <= 0.0 or izz <= 0.0 or d2 <= 0.0 or d3 <= 0.0:
+                issues.append(
+                    Issue(
+                        "BAD_INERTIA",
+                        f"{mname}/{lname}: inertia tensor is not positive-definite "
+                        f"(ixx={ixx}, iyy={iyy}, izz={izz})",
+                    )
+                )
+            elif (
+                ixx + iyy < izz - 1e-6
+                or ixx + izz < iyy - 1e-6
+                or iyy + izz < ixx - 1e-6
+            ):
+                issues.append(
+                    Issue(
+                        "BAD_INERTIA",
+                        f"{mname}/{lname}: principal moments violate triangle inequality "
+                        f"(ixx={ixx}, iyy={iyy}, izz={izz})",
+                    )
+                )
+
+
+def _check_core_plugins(world: ET.Element, issues: list[Issue]) -> None:
+    """Optionally verify that core gz-sim world plugins are declared."""
+    plugin_names = [
+        (p.attrib.get("filename", "") + " " + p.attrib.get("name", "")).lower()
+        for p in world.findall("plugin")
+    ]
+    required = (
+        ("physics", "gz-sim-physics-system"),
+        ("user-commands", "gz-sim-user-commands-system"),
+        ("scene-broadcaster", "gz-sim-scene-broadcaster-system"),
+    )
+    for token, label in required:
+        if not any(token in pn for pn in plugin_names):
+            issues.append(Issue("MISSING_PLUGIN", f"World is missing core plugin: {label}"))
+
+
 def audit_sdf(
     sdf_path: str | Path,
     *,
     custom_extents: dict[str, tuple[float, float, float]] | None = None,
+    strict_plugins: bool = False,
 ) -> AuditReport:
     """Run all static geometry, texture, Z-fighting, grounding, and clipping checks on an SDF."""
     path = Path(sdf_path).resolve()
@@ -227,8 +342,13 @@ def audit_sdf(
     if custom_extents:
         extents_overrides.update(custom_extents)
 
-    # 1. Missing texture and heightmap URIs
+    # 1. Missing textures, meshes, duplicate names, inertials, and optional plugin checks
     _check_missing_textures(root, base_dir, issues)
+    _check_missing_meshes(root, base_dir, issues)
+    _check_duplicate_names(world, issues)
+    _check_inertials(world, issues)
+    if strict_plugins:
+        _check_core_plugins(world, issues)
 
     # 2. Collect static geometries, slabs, walls, and inline heightmaps from <model> elements
     visual_geoms: list[tuple[str, str, AABB, str, tuple[float, float, float]]] = []
@@ -538,6 +658,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional JSON or TOML file mapping model names to [hx, hy, hz] half-extents",
     )
     ap.add_argument("--json", action="store_true", dest="as_json", help="Print report as JSON")
+    ap.add_argument(
+        "--strict-plugins",
+        action="store_true",
+        help="Flag missing core gz-sim world plugins (Physics, UserCommands, SceneBroadcaster)",
+    )
     return ap
 
 
@@ -552,7 +677,11 @@ def main(argv: list[str] | None = None) -> int:
         extents.update(_load_extents_file(Path(args.extents).expanduser()))
 
     try:
-        report = audit_sdf(sdf_path, custom_extents=extents or None)
+        report = audit_sdf(
+            sdf_path,
+            custom_extents=extents or None,
+            strict_plugins=args.strict_plugins,
+        )
     except (FileNotFoundError, ET.ParseError, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         return 2

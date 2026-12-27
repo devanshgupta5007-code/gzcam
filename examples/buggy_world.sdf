@@ -1,0 +1,57 @@
+<?xml version="1.0" ?>
+<sdf version="1.9">
+  <world name="gzcam_buggy_demo">
+    <model name="room">
+      <static>true</static>
+      <link name="link">
+        <visual name="floor_slab">
+          <pose>0 0 -0.05 0 0 0</pose>
+          <geometry><box><size>10 10 0.1</size></box></geometry>
+          <material>
+            <pbr><metal><albedo_map>textures/missing_floor.png</albedo_map></metal></pbr>
+          </material>
+        </visual>
+        <!-- Wall top at z=0.0 is flush with floor_slab top (Z-fighting) -->
+        <visual name="flush_divider">
+          <pose>0 0 -0.5 0 0 0</pose>
+          <geometry><box><size>4 0.2 1.0</size></box></geometry>
+        </visual>
+        <visual name="east_wall">
+          <pose>4.9 0 1.25 0 0 0</pose>
+          <geometry><box><size>0.2 10 2.5</size></box></geometry>
+        </visual>
+      </link>
+    </model>
+
+    <!-- Floating model with bad inertia (zero mass) and missing mesh -->
+    <model name="floating_prop">
+      <pose>0 0 1.2 0 0 0</pose>
+      <link name="body">
+        <inertial>
+          <mass>0.0</mass>
+          <inertia>
+            <ixx>-0.1</ixx><ixy>0</ixy><ixz>0</ixz>
+            <iyy>0.1</iyy><iyz>0</iyz>
+            <izz>0.1</izz>
+          </inertia>
+        </inertial>
+        <visual name="prop_vis">
+          <geometry><box><size>0.6 0.6 0.6</size></box></geometry>
+        </visual>
+        <visual name="missing_mesh_vis">
+          <geometry><mesh><uri>meshes/does_not_exist.dae</uri></mesh></geometry>
+        </visual>
+      </link>
+    </model>
+
+    <!-- Duplicate model name clipping into east_wall -->
+    <model name="floating_prop">
+      <pose>4.75 0 0.5 0 0 0</pose>
+      <link name="body">
+        <visual name="clip_vis">
+          <geometry><cylinder><radius>0.35</radius><length>1.0</length></cylinder></geometry>
+        </visual>
+      </link>
+    </model>
+  </world>
+</sdf>

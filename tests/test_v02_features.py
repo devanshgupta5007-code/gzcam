@@ -1,0 +1,193 @@
+"""Unit tests for v0.2 features: gzcheck extensions, diff, spin, batch, follow, headless, urdf, MCP."""
+
+from __future__ import annotations
+
+import json
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from unittest.mock import patch
+
+from PIL import Image
+
+from gzcam.check import audit_sdf
+from gzcam.cli import main as cli_main
+from gzcam.mcp_server import handle_request
+from gzcam.session import (
+    HEADLESS_SENSOR_MODEL,
+    capture_headless_frame,
+    control_world,
+    get_live_entity_pose,
+    inject_headless_camera,
+    save_state,
+)
+from gzcam.urdf import build_preview_world
+from gzcam.visual import load_batch_spec, render_diff, stitch_turntable
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def test_example_demo_and_buggy_worlds():
+    clean = audit_sdf(REPO_ROOT / "examples" / "demo_world.sdf")
+    assert clean.issue_count == 0
+
+    strict = audit_sdf(REPO_ROOT / "examples" / "demo_world.sdf", strict_plugins=True)
+    assert any(i.kind == "MISSING_PLUGIN" for i in strict.issues)
+
+    buggy = audit_sdf(REPO_ROOT / "examples" / "buggy_world.sdf")
+    kinds = {i.kind for i in buggy.issues}
+    assert "MISSING_TEX" in kinds
+    assert "MISSING_MESH" in kinds
+    assert "BAD_INERTIA" in kinds
+    assert "DUPLICATE_NAME" in kinds
+    assert "Z_FIGHT" in kinds
+    assert "GROUNDING" in kinds
+    assert "WALL_CLIP" in kinds
+
+
+def test_render_diff_and_cli_diff(tmp_path: Path, capsys):
+    a = tmp_path / "before.png"
+    b = tmp_path / "after.png"
+    out = tmp_path / "diff.png"
+    Image.new("RGB", (120, 80), color=(50, 50, 50)).save(a)
+    Image.new("RGB", (120, 80), color=(50, 50, 50)).save(b)
+
+    same = render_diff(a, b, out)
+    assert same["mean_abs_diff"] == 0.0
+    assert same["changed_pct"] == 0.0
+    with Image.open(out) as im:
+        assert im.size == (360, 80)
+
+    # Modify after image and run via CLI
+    Image.new("RGB", (120, 80), color=(200, 50, 50)).save(b)
+    rc = cli_main(["diff", str(a), str(b), "--out", str(out)])
+    assert rc == 0
+    metrics = json.loads(capsys.readouterr().out)
+    assert metrics["mean_abs_diff"] > 40.0
+    assert metrics["changed_pct"] == 100.0
+
+
+def test_stitch_turntable_gif(tmp_path: Path):
+    frames = []
+    for i in range(4):
+        p = tmp_path / f"f{i}.png"
+        Image.new("RGB", (160, 100), color=(40 * i, 100, 150)).save(p)
+        frames.append(p)
+    out_gif = tmp_path / "spin.gif"
+    stitch_turntable(frames, out_gif, fps=8, width=160)
+    assert out_gif.is_file()
+    with Image.open(out_gif) as im:
+        assert getattr(im, "n_frames", 1) == 4
+
+
+def test_batch_spec_and_cli_batch(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("GZCAM_CACHE_DIR", str(tmp_path / "cache"))
+    views = load_batch_spec(REPO_ROOT / "examples" / "views.toml")
+    assert len(views) == 3
+
+    save_state({"sdf": str(REPO_ROOT / "examples" / "demo_world.sdf"), "partition": "p"})
+
+    def fake_capture(state, out_path=None, **kwargs):
+        p = Path(out_path)
+        Image.new("RGB", (64, 48), color=(30, 60, 90)).save(p)
+        return str(p)
+
+    out_dir = tmp_path / "batch_out"
+    with (
+        patch("gzcam.cli.move_camera") as mock_move,
+        patch("gzcam.cli.capture", side_effect=fake_capture),
+    ):
+        rc = cli_main(["batch", str(REPO_ROOT / "examples" / "views.toml"), "--out-dir", str(out_dir)])
+
+    assert rc == 0
+    assert mock_move.call_count == 3
+    assert (out_dir / "overview.png").is_file()
+    assert (out_dir / "crate_front.png").is_file()
+    assert (out_dir / "top_down.png").is_file()
+
+
+def test_live_follow_and_world_control(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("GZCAM_CACHE_DIR", str(tmp_path / "cache"))
+    st = {"sdf": str(REPO_ROOT / "examples" / "demo_world.sdf"), "world_name": "gzcam_demo", "partition": "p"}
+    save_state(st)
+
+    with patch("gzcam.session.subprocess.check_output", return_value="Model: [rover]\n  - XYZ: [1.5 -2.25 0.3]\n"):
+        pos = get_live_entity_pose(st, "rover")
+    assert pos == (1.5, -2.25, 0.3)
+
+    class _OkProc:
+        returncode = 0
+        stdout = "data: true\n"
+
+    with patch("gzcam.session.subprocess.run", return_value=_OkProc()):
+        assert control_world(st, pause=True) is True
+        assert control_world(st, pause=True, step=5) is True
+
+
+def test_headless_camera_injection_and_topic_decode(tmp_path: Path):
+    injected = inject_headless_camera(
+        REPO_ROOT / "examples" / "demo_world.sdf",
+        tmp_path / "headless.sdf",
+    )
+    root = ET.parse(injected).getroot()
+    names = [m.attrib.get("name") for m in root.findall("world/model")]
+    assert HEADLESS_SENSOR_MODEL in names
+
+    # 2x2 RGB image (12 bytes: red, green, blue, white)
+    payload = b'width: 2\nheight: 2\ndata: "\\377\\000\\000\\000\\377\\000\\000\\000\\377\\377\\377\\377"\n'
+
+    class _TopicProc:
+        returncode = 0
+        stdout = payload
+
+    out_png = tmp_path / "headless_shot.png"
+    with patch("gzcam.session.subprocess.run", return_value=_TopicProc()):
+        capture_headless_frame({"partition": "p"}, out_png)
+
+    with Image.open(out_png) as im:
+        assert im.size == (2, 2)
+        assert im.getpixel((0, 0)) == (255, 0, 0)
+        assert im.getpixel((1, 0)) == (0, 255, 0)
+
+
+def test_build_preview_world_for_urdf(tmp_path: Path):
+    urdf = tmp_path / "bot.urdf"
+    urdf.write_text("<robot name='bot'/>", encoding="utf-8")
+
+    class _SdfProc:
+        returncode = 0
+        stdout = "<sdf version='1.9'><model name='bot'><link name='base'/></model></sdf>"
+        stderr = ""
+
+    with patch("gzcam.urdf.subprocess.run", return_value=_SdfProc()):
+        world_sdf, model_name = build_preview_world(urdf, tmp_path / "out")
+
+    assert model_name == "bot"
+    assert world_sdf.is_file()
+    assert "<world name=\"gzcam_preview\">" in world_sdf.read_text(encoding="utf-8")
+
+
+def test_mcp_server_protocol():
+    init = handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+    assert init is not None
+    assert init["result"]["serverInfo"]["name"] == "gzcam-mcp"
+
+    listed = handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+    assert listed is not None
+    tool_names = {t["name"] for t in listed["result"]["tools"]}
+    assert {"gzcheck_audit", "gzcam_open", "gzcam_orbit", "gzcam_follow", "gzcam_close"} <= tool_names
+
+    called = handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "gzcheck_audit",
+                "arguments": {"target": str(REPO_ROOT / "examples" / "demo_world.sdf")},
+            },
+        }
+    )
+    assert called is not None
+    assert called["result"]["isError"] is False
+    report = json.loads(called["result"]["content"][0]["text"])
+    assert report["issue_count"] == 0

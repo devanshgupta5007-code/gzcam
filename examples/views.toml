@@ -1,0 +1,24 @@
+# Example batch viewpoint manifest for `gzcam batch examples/views.toml --out-dir shots/`
+
+[[views]]
+name = "overview"
+mode = "look"
+cam = [5.5, -5.5, 4.5]
+at = [0.0, 0.0, 0.5]
+
+[[views]]
+name = "crate_front"
+mode = "entity"
+entity = "target_crate"
+dist = 2.4
+yaw = 35.0
+elev = 22.0
+zoff = 0.2
+
+[[views]]
+name = "top_down"
+mode = "top"
+x = 0.0
+y = 0.0
+h = 12.0
+z = 0.0

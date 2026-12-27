@@ -1,8 +1,8 @@
 # gzcam
 
-Portable interactive Gazebo camera CLI (`gzcam`) and static SDF world geometry auditor (`gzcheck`).
+Portable interactive Gazebo camera CLI (`gzcam`), static SDF world geometry auditor (`gzcheck`), and stdio MCP server (`gzcam-mcp`) for ROS 2 and Gazebo Sim.
 
-Built for inspecting Gazebo Sim worlds from the terminal, scripting repeatable multi-angle contact sheets, and catching SDF geometry bugs before launching a full robotics stack.
+Built for inspecting Gazebo worlds and URDF/Xacro models from the terminal, scripting repeatable multi-angle contact sheets and turntables, catching SDF bugs in CI, and giving AI coding agents eyes into Gazebo.
 
 ![gzcam 4-angle orbit contact sheet](docs/orbit_demo.png)
 
@@ -11,65 +11,91 @@ Built for inspecting Gazebo Sim worlds from the terminal, scripting repeatable m
 ## Features
 
 ### `gzcam` — Interactive Gazebo Camera CLI
-- **Persistent session**: Open any `.sdf` world (or named profile from `~/.config/gzcam/config.toml`) once and fire fast camera commands without restarting Gazebo.
-- **Full command set**: `open`, `close`, `status`, `list`, `look`, `entity`, `orbit` (2x2 labeled contact sheet), `top`, `shot`, and `reload`.
-- **Portable launcher**: Invokes `gz` directly by default, or wraps it via `--launcher` / `GZCAM_LAUNCHER` for Docker, Distrobox, or ROS 2 environment scripts.
+- **Persistent session**: Open any `.sdf` world (or named profile from `~/.config/gzcam/config.toml`) once and run fast camera commands without restarting Gazebo.
+- **Full command set**:
+  - Session & navigation: `open`, `close`, `status`, `list`, `reload`
+  - Camera shots: `look`, `entity`, `orbit` (2x2 labeled contact sheet), `top`, `shot`, `spin` (360-deg GIF/MP4 turntable)
+  - Live robotics & physics control: `follow` (tracks moving robots via `gz model`), `pause`, `play`, `step`
+  - Model inspection & regression: `preview` (`.urdf` / `.urdf.xacro` / model `.sdf`), `batch` (TOML/JSON viewpoint manifests), `diff` (3-panel `BEFORE | AFTER | DIFF HEATMAP`)
+- **Headless Docker/CI mode (`open --headless`)**: Launches `gz sim -s -r` with an injected camera sensor topic (`/gzcam/image`) so you can capture views without a display server.
+- **Portable launcher**: Calls `gz` directly by default, or wraps it via `--launcher` / `GZCAM_LAUNCHER` for Docker, Distrobox, or ROS 2 scripts.
 - **Pluggable screenshot backends**: Prefers Gazebo's built-in `/gui/screenshot` service (`gz`), with automatic fallbacks to `hypruse` (Hyprland), `grim` (Wayland), and `scrot` + `xdotool` (X11 / Ubuntu GNOME).
 
 ### `gzcheck` — Static SDF World Auditor
-- **Missing textures**: Verifies `<albedo_map>`, `<normal_map>`, `<roughness_map>`, `<metalness_map>`, `<emissive_map>`, and `<heightmap><uri>` paths.
-- **Coplanar Z-fighting**: Flags walls or overlapping floor slabs with flush top faces within 1.5 cm.
-- **Grounding checks**: Detects floating or sunk models against floor slabs or `<heightmap>` terrain (both inline and inside included models).
-- **Bounding-box clipping**: Parses `<box>`, `<cylinder>`, and `<sphere>` geometry extents directly from SDF, with optional custom overrides via `--extents` or `config.toml`.
+- **Missing assets**: Validates `<albedo_map>`, `<normal_map>`, `<roughness_map>`, `<metalness_map>`, `<emissive_map>`, `<heightmap><uri>`, and `<mesh><uri>` paths.
+- **Physics & naming sanity**: Flags zero/negative mass, non-positive-definite `<inertial>` tensors (Sylvester's criterion + triangle inequality), duplicate entity names, and (with `--strict-plugins`) missing core `gz-sim` plugins.
+- **Geometry & grounding**: Detects coplanar Z-fighting between walls and floor slabs, floating/sunk models against slabs or `<heightmap>` terrain, and bounding-box wall/obstacle clipping parsed directly from SDF `<box>`, `<cylinder>`, and `<sphere>` primitives.
+- **CI ready**: Returns exit code `1` when issues are found and supports `--json` output.
+
+### `gzcam-mcp` & Agent Skill
+- Zero-extra-dependency stdio MCP server (`gzcam-mcp`) exposing `gzcheck_audit`, `gzcam_list`, `gzcam_open`, `gzcam_look`, `gzcam_orbit`, `gzcam_follow`, and `gzcam_close`.
+- Drop-in agent skill at [`skill/SKILL.md`](skill/SKILL.md).
 
 ## Installation
 
 Requires Python 3.10+ and `uv` (or `pip`).
 
 ```bash
-uv tool install .
+uv tool install git+https://github.com/devanshgupta5007-code/gzcam
 # Or for local editable development:
 uv tool install --editable .
 ```
 
 ## Quick Start
 
-### Audit an SDF world statically
+### 1. Try `gzcheck` on the bundled example worlds (no Gazebo required)
 
 ```bash
-gzcheck /path/to/world.sdf
-gzcheck /path/to/world.sdf --json
+gzcheck examples/demo_world.sdf
+gzcheck examples/buggy_world.sdf
+gzcheck examples/buggy_world.sdf --json
 ```
 
-### Inspect a world interactively with `gzcam`
+### 2. Inspect a world interactively with `gzcam`
 
 ```bash
-# Open any SDF world directly with `gz`
-gzcam open /path/to/world.sdf
+# Open any SDF world directly with `gz` (or pass --headless for Docker/CI)
+gzcam open examples/demo_world.sdf
 
-# Or through a container / ROS 2 launcher wrapper
+# Or through a container / ROS 2 wrapper
 gzcam open /path/to/world.sdf --launcher "distrobox enter ros2-humble --"
 
-# List named entities and coordinates in the world
+# List named entities and coordinates
 gzcam list
 
 # Move camera to (4, -3, 2.5) looking at (0, 0, 0.8)
 gzcam look 4 -3 2.5 --at 0 0 0.8 --out view.png
 
-# Frame an entity by name or unique substring
-gzcam entity chair_1 --dist 2.8 --yaw 35 --elev 22 --out chair.png
+# 4-angle (0 / 90 / 180 / 270 deg) 2x2 labeled contact sheet
+gzcam orbit target_crate --dist 2.8 --elev 24 --out orbit.png
 
-# Capture a 4-angle (0 / 90 / 180 / 270 deg) 2x2 labeled contact sheet
-gzcam orbit chair_1 --dist 3.0 --elev 24 --out orbit.png
+# 360-degree animated turntable GIF (or .mp4 with ffmpeg)
+gzcam spin target_crate --steps 16 --fps 8 --out turntable.gif
 
-# Top-down overview at (0, 0) from height 14 m
-gzcam top 0 0 --h 14 --out top.png
+# Track a moving robot in real time, or step physics
+gzcam follow rover --dist 2.5 --out rover.png
+gzcam pause && gzcam step 50 && gzcam play
+
+# Preview any URDF or Xacro robot in one command
+gzcam preview robot.urdf.xacro --out robot_orbit.png
+
+# Batch viewpoints & before/after visual diff
+gzcam batch examples/views.toml --out-dir shots/
+gzcam diff before.png after.png --out diff.png
 
 # Reload after editing the SDF and restore the last camera pose
 gzcam reload
 
-# Close the session cleanly
+# Close cleanly
 gzcam close
+```
+
+## GitHub Actions CI Example
+
+```yaml
+- name: Audit Gazebo SDF worlds
+  run: |
+    uvx --from git+https://github.com/devanshgupta5007-code/gzcam gzcheck worlds/my_world.sdf
 ```
 
 ## Configuration (`~/.config/gzcam/config.toml`)

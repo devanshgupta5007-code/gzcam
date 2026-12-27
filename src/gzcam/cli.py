@@ -23,11 +23,15 @@ from gzcam.geometry import parse_sdf_entities
 from gzcam.session import (
     capture,
     close_session,
+    control_world,
+    get_live_entity_pose,
     get_status,
     load_state,
     move_camera,
     open_session,
 )
+from gzcam.urdf import build_preview_world
+from gzcam.visual import load_batch_spec, render_diff, stitch_turntable
 
 
 def _resolve_entity(name: str, entities: dict[str, tuple[float, float, float]]) -> str:
@@ -61,9 +65,11 @@ def cmd_open(args: argparse.Namespace, cfg: GzcamConfig) -> int:
         backend_override=args.backend,
         cwd_override=args.cwd,
         timeout=args.timeout,
+        headless=args.headless,
     )
+    mode = "headless" if st.get("headless") else "gui"
     print(
-        f"READY target={st['target']} partition={st['partition']} "
+        f"READY target={st['target']} mode={mode} partition={st['partition']} "
         f"pid={st['pid']} win={st.get('win') or 'none'}"
     )
     return 0
@@ -244,6 +250,7 @@ def cmd_reload(args: argparse.Namespace, cfg: GzcamConfig) -> int:
         launcher_override=launcher,
         backend_override=backend,
         cwd_override=st.get("cwd"),
+        headless=bool(st.get("headless", False)),
     )
     if last_cam and last_tgt:
         move_camera(
@@ -263,6 +270,193 @@ def cmd_reload(args: argparse.Namespace, cfg: GzcamConfig) -> int:
         print(p)
     else:
         print(f"RELOADED target={target} partition={st2['partition']}")
+    return 0
+
+
+def cmd_follow(args: argparse.Namespace, cfg: GzcamConfig) -> int:
+    st = load_state()
+    launcher = _launcher_arg(args)
+    live_pos = get_live_entity_pose(st, args.name, launcher_override=launcher)
+    if live_pos is None:
+        ents = parse_sdf_entities(st.get("sdf"))
+        resolved = _resolve_entity(args.name, ents)
+        live_pos = ents[resolved]
+        source = "sdf"
+    else:
+        resolved = args.name
+        source = "live"
+
+    ex, ey, ez = live_pos
+    tz = ez + args.zoff
+    yr = math.radians(args.yaw)
+    er = math.radians(args.elev)
+    d_xy = args.dist * math.cos(er)
+    cam = (ex + d_xy * math.cos(yr), ey + d_xy * math.sin(yr), tz + args.dist * math.sin(er))
+    move_camera(
+        st,
+        cam,
+        (ex, ey, tz),
+        settle_time=cfg.settle_time,
+        launcher_override=launcher,
+    )
+    p = capture(
+        st,
+        args.out,
+        backend_override=args.backend,
+        launcher_override=launcher,
+        crop_sidebar=_crop_flag(args, cfg),
+    )
+    print(f"{p}  # follow={resolved} ({source}) at ({ex:.2f},{ey:.2f},{ez:.2f})")
+    return 0
+
+
+def cmd_pause(args: argparse.Namespace, cfg: GzcamConfig) -> int:
+    st = load_state()
+    ok = control_world(st, pause=True, launcher_override=_launcher_arg(args))
+    print("PAUSED" if ok else "PAUSE_FAILED")
+    return 0 if ok else 1
+
+
+def cmd_play(args: argparse.Namespace, cfg: GzcamConfig) -> int:
+    st = load_state()
+    ok = control_world(st, pause=False, launcher_override=_launcher_arg(args))
+    print("PLAYING" if ok else "PLAY_FAILED")
+    return 0 if ok else 1
+
+
+def cmd_step(args: argparse.Namespace, cfg: GzcamConfig) -> int:
+    st = load_state()
+    ok = control_world(st, pause=True, step=args.count, launcher_override=_launcher_arg(args))
+    print(f"STEPPED {args.count}" if ok else "STEP_FAILED")
+    return 0 if ok else 1
+
+
+def cmd_spin(args: argparse.Namespace, cfg: GzcamConfig) -> int:
+    st = load_state()
+    launcher = _launcher_arg(args)
+    live_pos = get_live_entity_pose(st, args.name, launcher_override=launcher)
+    if live_pos is not None:
+        resolved = args.name
+        ex, ey, ez = live_pos
+    else:
+        ents = parse_sdf_entities(st.get("sdf"))
+        resolved = _resolve_entity(args.name, ents)
+        ex, ey, ez = ents[resolved]
+
+    tz = ez + args.zoff
+    er = math.radians(args.elev)
+    d_xy = args.dist * math.cos(er)
+    frames: list[str] = []
+    n = max(4, args.steps)
+    for i in range(n):
+        yaw_deg = 360.0 * i / n
+        yr = math.radians(yaw_deg)
+        cam = (ex + d_xy * math.cos(yr), ey + d_xy * math.sin(yr), tz + args.dist * math.sin(er))
+        move_camera(
+            st,
+            cam,
+            (ex, ey, tz),
+            settle_time=cfg.settle_time,
+            launcher_override=launcher,
+        )
+        p = capture(
+            st,
+            backend_override=args.backend,
+            launcher_override=launcher,
+            crop_sidebar=_crop_flag(args, cfg),
+        )
+        frames.append(p)
+
+    shot_dir = get_shot_dir()
+    shot_dir.mkdir(parents=True, exist_ok=True)
+    outp = args.out or str(shot_dir / f"spin_{resolved}_{int(time.time())}.gif")
+    result = stitch_turntable(frames, outp, fps=args.fps, width=args.width)
+    print(result)
+    return 0
+
+
+def cmd_preview(args: argparse.Namespace, cfg: GzcamConfig) -> int:
+    launcher = _launcher_arg(args) if args.launcher is not None else cfg.launcher
+    shot_dir = get_shot_dir()
+    world_sdf, model_name = build_preview_world(
+        args.file, shot_dir / "preview", launcher=launcher
+    )
+    open_session(
+        str(world_sdf),
+        cfg,
+        ws=args.ws,
+        launcher_override=launcher,
+        backend_override=args.backend,
+        timeout=args.timeout,
+        headless=args.headless,
+    )
+    orbit_args = argparse.Namespace(
+        name=model_name,
+        dist=args.dist,
+        elev=args.elev,
+        zoff=args.zoff,
+        out=args.out,
+        backend=args.backend,
+        launcher=args.launcher,
+        no_crop=args.no_crop,
+    )
+    rc = cmd_orbit(orbit_args, cfg)
+    if not args.keep_open:
+        close_session(quiet=True)
+    return rc
+
+
+def cmd_batch(args: argparse.Namespace, cfg: GzcamConfig) -> int:
+    st = load_state()
+    views = load_batch_spec(args.spec)
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ents = parse_sdf_entities(st.get("sdf"))
+    launcher = _launcher_arg(args)
+    saved: list[str] = []
+
+    for idx, v in enumerate(views):
+        vname = str(v.get("name") or f"view_{idx:02d}")
+        mode = str(v.get("mode") or "look")
+        dest = str(out_dir / f"{vname}.png")
+        if mode == "look":
+            cam = tuple(float(c) for c in v["cam"])
+            at = tuple(float(c) for c in v["at"])
+            move_camera(st, cam, at, settle_time=cfg.settle_time, launcher_override=launcher)
+        elif mode == "top":
+            x, y = float(v["x"]), float(v["y"])
+            h, z = float(v.get("h", 14.0)), float(v.get("z", 0.0))
+            move_camera(st, (x, y - 0.15, h), (x, y, z), settle_time=cfg.settle_time, launcher_override=launcher)
+        elif mode == "entity":
+            resolved = _resolve_entity(str(v["entity"]), ents)
+            ex, ey, ez = ents[resolved]
+            zoff = float(v.get("zoff", 0.55))
+            dist = float(v.get("dist", 2.8))
+            yr = math.radians(float(v.get("yaw", 35.0)))
+            er = math.radians(float(v.get("elev", 22.0)))
+            d_xy = dist * math.cos(er)
+            tz = ez + zoff
+            cam = (ex + d_xy * math.cos(yr), ey + d_xy * math.sin(yr), tz + dist * math.sin(er))
+            move_camera(st, cam, (ex, ey, tz), settle_time=cfg.settle_time, launcher_override=launcher)
+        else:
+            raise ValueError(f"gzcam: unsupported batch view mode '{mode}' in view '{vname}'")
+
+        p = capture(
+            st,
+            dest,
+            backend_override=args.backend,
+            launcher_override=launcher,
+            crop_sidebar=_crop_flag(args, cfg),
+        )
+        saved.append(p)
+        print(p)
+
+    return 0
+
+
+def cmd_diff(args: argparse.Namespace, cfg: GzcamConfig) -> int:
+    metrics = render_diff(args.before, args.after, args.out, amplify=args.amplify)
+    print(json.dumps(metrics, indent=2))
     return 0
 
 
@@ -302,6 +496,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--backend", choices=VALID_BACKENDS, default=None, help="Screenshot backend")
     p.add_argument("--cwd", default=None, help="Working directory for Gazebo process")
     p.add_argument("--timeout", type=float, default=35.0, help="Startup timeout in seconds")
+    p.add_argument(
+        "--headless",
+        action="store_true",
+        help="Run Gazebo server-only (-s) with an injected camera sensor topic (for Docker/CI)",
+    )
     p.set_defaults(fn=cmd_open)
 
     p = sub.add_parser("close", help="Close the active Gazebo session")
@@ -354,6 +553,66 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("reload", help="Restart current world and restore last camera pose")
     _add_capture_flags(p)
     p.set_defaults(fn=cmd_reload)
+
+    p = sub.add_parser("follow", help="Track a live moving robot/model via gz model pose")
+    p.add_argument("name", help="Live model name")
+    p.add_argument("--dist", type=float, default=2.8, help="Camera distance in meters")
+    p.add_argument("--yaw", type=float, default=35.0, help="Azimuth angle in degrees")
+    p.add_argument("--elev", type=float, default=22.0, help="Elevation angle in degrees")
+    p.add_argument("--zoff", type=float, default=0.55, help="Vertical target offset in meters")
+    _add_capture_flags(p)
+    p.set_defaults(fn=cmd_follow)
+
+    p = sub.add_parser("pause", help="Pause simulation physics")
+    p.add_argument("--launcher", default=None, help="Wrapper command prefix for gz")
+    p.set_defaults(fn=cmd_pause)
+
+    p = sub.add_parser("play", help="Resume simulation physics")
+    p.add_argument("--launcher", default=None, help="Wrapper command prefix for gz")
+    p.set_defaults(fn=cmd_play)
+
+    p = sub.add_parser("step", help="Advance paused simulation by N physics steps")
+    p.add_argument("count", type=int, nargs="?", default=1, help="Number of physics steps")
+    p.add_argument("--launcher", default=None, help="Wrapper command prefix for gz")
+    p.set_defaults(fn=cmd_step)
+
+    p = sub.add_parser("spin", help="Capture a smooth 360-degree turntable GIF or MP4")
+    p.add_argument("name", help="Entity name or unique substring")
+    p.add_argument("--steps", type=int, default=16, help="Number of frames around 360 deg")
+    p.add_argument("--fps", type=int, default=8, help="Output frames per second")
+    p.add_argument("--width", type=int, default=800, help="Output width in pixels")
+    p.add_argument("--dist", type=float, default=2.8, help="Camera distance in meters")
+    p.add_argument("--elev", type=float, default=22.0, help="Elevation angle in degrees")
+    p.add_argument("--zoff", type=float, default=0.55, help="Vertical target offset in meters")
+    _add_capture_flags(p)
+    p.set_defaults(fn=cmd_spin)
+
+    p = sub.add_parser("preview", help="Wrap a .urdf, .xacro, or model .sdf and capture an orbit sheet")
+    p.add_argument("file", help="Path to .urdf, .urdf.xacro, or model .sdf")
+    p.add_argument("--dist", type=float, default=2.5, help="Camera distance in meters")
+    p.add_argument("--elev", type=float, default=22.0, help="Elevation angle in degrees")
+    p.add_argument("--zoff", type=float, default=0.45, help="Vertical target offset in meters")
+    p.add_argument("--ws", type=int, default=None, help="Optional Hyprland workspace number")
+    p.add_argument("--timeout", type=float, default=35.0, help="Startup timeout in seconds")
+    p.add_argument("--headless", action="store_true", help="Run preview in headless mode")
+    p.add_argument("--keep-open", action="store_true", help="Leave Gazebo open after capturing")
+    _add_capture_flags(p)
+    p.set_defaults(fn=cmd_preview)
+
+    p = sub.add_parser("batch", help="Capture multiple viewpoints from a TOML or JSON manifest")
+    p.add_argument("spec", help="Path to batch viewpoints .toml or .json file")
+    p.add_argument("--out-dir", required=True, help="Directory to write captured PNGs")
+    p.add_argument("--backend", choices=VALID_BACKENDS, default=None, help="Screenshot backend")
+    p.add_argument("--launcher", default=None, help="Wrapper command prefix for gz")
+    p.add_argument("--no-crop", action="store_true", help="Disable sidebar cropping")
+    p.set_defaults(fn=cmd_batch)
+
+    p = sub.add_parser("diff", help="Create a 3-panel BEFORE | AFTER | DIFF HEATMAP comparison PNG")
+    p.add_argument("before", help="Path to before PNG")
+    p.add_argument("after", help="Path to after PNG")
+    p.add_argument("--out", required=True, help="Output comparison PNG path")
+    p.add_argument("--amplify", type=float, default=4.0, help="Heatmap amplification factor")
+    p.set_defaults(fn=cmd_diff)
 
     return ap
 
