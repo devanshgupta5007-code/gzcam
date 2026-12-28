@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -12,6 +13,12 @@ try:
     import tomllib  # Python 3.11+
 except ModuleNotFoundError:  # pragma: no cover
     import tomli as tomllib  # type: ignore[no-redef]
+
+
+def sanitize_name(name: str, fallback: str = "item") -> str:
+    """Sanitize a user/SDF identifier for safe single-segment filenames."""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", name.strip()).strip("._-")
+    return cleaned or fallback
 
 
 def get_config_path() -> Path:
@@ -35,6 +42,9 @@ def get_cache_dir() -> Path:
 
 
 def get_state_file() -> Path:
+    session = os.environ.get("GZCAM_SESSION", "").strip()
+    if session:
+        return get_cache_dir() / "sessions" / f"{sanitize_name(session, 'default')}.json"
     return get_cache_dir() / "state.json"
 
 

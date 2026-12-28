@@ -36,8 +36,39 @@ def _is_x11() -> bool:
     return bool(os.environ.get("DISPLAY"))
 
 
+def _match_hyprland_gz_client(clients: list[dict], ws: str | int | None = None) -> dict | None:
+    """Return the best matching Gazebo client, preferring window class over title."""
+    class_re = re.compile(r"(?:^|[^a-z0-9])(gz|ign|gazebo)(?:[^a-z0-9]|$)", re.IGNORECASE)
+    filtered = [
+        c
+        for c in clients
+        if ws is None or str((c.get("workspace") or {}).get("id")) == str(ws)
+    ]
+    for c in filtered:
+        cls = f"{c.get('class') or ''} {c.get('initialClass') or ''}"
+        if class_re.search(cls):
+            return c
+    for c in filtered:
+        if "gazebo" in (c.get("title") or "").lower():
+            return c
+    return None
+
+
 def find_gz_window(ws: str | int | None = None) -> str | None:
     """Find a running Gazebo GUI window ID using the active desktop's tool if available."""
+    if _is_hyprland() and _has_cmd("hyprctl"):
+        try:
+            clients = json.loads(
+                subprocess.check_output(
+                    ["hyprctl", "clients", "-j"], text=True, stderr=subprocess.DEVNULL
+                )
+            )
+            matched = _match_hyprland_gz_client(clients, ws=ws)
+            if matched and matched.get("address"):
+                return str(matched["address"])
+        except (subprocess.SubprocessError, OSError, ValueError):
+            pass
+
     if _is_hyprland() and _has_cmd("hypruse"):
         try:
             out = subprocess.check_output(["hypruse", "desktop"], text=True, stderr=subprocess.DEVNULL)
@@ -52,17 +83,17 @@ def find_gz_window(ws: str | int | None = None) -> str | None:
                     return parts[1]
 
     if _is_x11() and _has_cmd("xdotool"):
-        try:
-            out = subprocess.check_output(
-                ["xdotool", "search", "--name", "Gazebo"],
-                text=True,
-                stderr=subprocess.DEVNULL,
-            )
-            lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
-            if lines:
-                return lines[-1]
-        except (subprocess.SubprocessError, OSError):
-            pass
+        for args in (
+            ["xdotool", "search", "--class", "^([Gg]z|[Ii]gn|[Gg]azebo)"],
+            ["xdotool", "search", "--name", "Gazebo"],
+        ):
+            try:
+                out = subprocess.check_output(args, text=True, stderr=subprocess.DEVNULL)
+                lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+                if lines:
+                    return lines[-1]
+            except (subprocess.SubprocessError, OSError):
+                continue
 
     return None
 
@@ -138,14 +169,13 @@ def capture_gz_service(
     resulting PNG to `out_path`.
     """
     out_path = out_path.resolve()
-    out_path.parent.mkdir(parents=True, exist_ok=True)
     if out_path.is_dir():
-        shutil.rmtree(out_path, ignore_errors=True)
-    elif out_path.exists():
-        out_path.unlink()
+        raise IsADirectoryError(f"gzcam: output path is a directory: {out_path}")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
 
     stage_dir = out_path.parent / f".gz_shot_{os.getpid()}_{int(time.time() * 1000)}"
     stage_dir.mkdir(parents=True, exist_ok=True)
+    safe_stage = str(stage_dir).replace("\\", "\\\\").replace('"', '\\"')
 
     cmd = [
         *(launcher or []),
@@ -160,7 +190,7 @@ def capture_gz_service(
         "--timeout",
         str(timeout_ms),
         "--req",
-        f'data: "{stage_dir}"',
+        f'data: "{safe_stage}"',
     ]
     env = os.environ.copy()
     if partition:
@@ -241,7 +271,7 @@ def capture_hypruse(
     return (out_path.is_file() and out_path.stat().st_size > 0), win
 
 
-def capture_grim(out_path: Path, crop_sidebar: bool = False) -> bool:
+def capture_grim(out_path: Path, crop_sidebar: bool = True) -> bool:
     """Capture the Gazebo window or screen using `grim` on Wayland."""
     if not (_is_wayland() and _has_cmd("grim")):
         return False
@@ -256,13 +286,12 @@ def capture_grim(out_path: Path, crop_sidebar: bool = False) -> bool:
             clients = json.loads(
                 subprocess.check_output(["hyprctl", "clients", "-j"], text=True)
             )
-            for c in clients:
-                if "Gazebo" in (c.get("title") or ""):
-                    at = c.get("at") or [0, 0]
-                    sz = c.get("size") or [0, 0]
-                    if sz[0] > 0 and sz[1] > 0:
-                        geom = f"{at[0]},{at[1]} {sz[0]}x{sz[1]}"
-                        break
+            matched = _match_hyprland_gz_client(clients)
+            if matched:
+                at = matched.get("at") or [0, 0]
+                sz = matched.get("size") or [0, 0]
+                if sz[0] > 0 and sz[1] > 0:
+                    geom = f"{at[0]},{at[1]} {sz[0]}x{sz[1]}"
         except (subprocess.SubprocessError, OSError, ValueError):
             geom = None
 

@@ -11,6 +11,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 from gzcam import __version__
 from gzcam.config import load_config, resolve_target
 from gzcam.geometry import (
@@ -21,6 +23,7 @@ from gzcam.geometry import (
     compose_pose,
     load_heightmap,
     merge_aabbs,
+    mesh_local_aabb,
     overlap_3d,
     parse_geometry_aabb,
     parse_pose,
@@ -55,6 +58,7 @@ TEXTURE_TAGS = (
 class Issue:
     kind: str
     message: str
+    severity: str = "error"
 
 
 @dataclass
@@ -101,7 +105,7 @@ def _find_model_sdf(model_dir: Path) -> Path | None:
 
 
 def _extract_model_primitive_aabb(model_sdf: Path) -> AABB | None:
-    """Compute a local AABB from primitive geometries (<box>, <cylinder>, <sphere>) in model.sdf."""
+    """Compute a local AABB from primitive or mesh geometries in model.sdf."""
     try:
         root = ET.parse(model_sdf).getroot()
     except (ET.ParseError, OSError):
@@ -109,15 +113,45 @@ def _extract_model_primitive_aabb(model_sdf: Path) -> AABB | None:
     model = root.find("model")
     if model is None:
         model = root
+    mp = parse_pose(model.findtext("pose"))
+    links = model.findall("link")
+    containers: list[tuple[Pose6, ET.Element]] = [
+        (compose_pose(mp, parse_pose(lk.findtext("pose"))), lk) for lk in links
+    ] or [(mp, model)]
+    base_dir = model_sdf.parent
     aabbs: list[AABB] = []
     for tag in ("collision", "visual"):
-        for link in model.findall("link"):
-            lp = parse_pose(link.findtext("pose"))
-            for elem in link.findall(tag):
+        for lp, container in containers:
+            for elem in container.findall(tag):
                 ep = compose_pose(lp, parse_pose(elem.findtext("pose")))
-                parsed = parse_geometry_aabb(elem.find("geometry"), ep)
+                geom = elem.find("geometry")
+                parsed = parse_geometry_aabb(geom, ep)
                 if parsed is not None:
                     aabbs.append(parsed[0])
+                    continue
+                if geom is None:
+                    continue
+                mesh_el = geom.find("mesh")
+                if mesh_el is None:
+                    continue
+                uri = (mesh_el.findtext("uri") or "").strip()
+                mpath = resolve_uri_path(uri, base_dir=base_dir) if uri else None
+                if mpath is None:
+                    continue
+                scale_vals = [float(x) for x in (mesh_el.findtext("scale") or "1 1 1").split()]
+                while len(scale_vals) < 3:
+                    scale_vals.append(scale_vals[-1] if scale_vals else 1.0)
+                local_mesh = mesh_local_aabb(mpath, (scale_vals[0], scale_vals[1], scale_vals[2]))
+                if local_mesh is not None:
+                    cx = 0.5 * (local_mesh[0] + local_mesh[1])
+                    cy = 0.5 * (local_mesh[2] + local_mesh[3])
+                    cz = 0.5 * (local_mesh[4] + local_mesh[5])
+                    sz = (
+                        local_mesh[1] - local_mesh[0],
+                        local_mesh[3] - local_mesh[2],
+                        local_mesh[5] - local_mesh[4],
+                    )
+                    aabbs.append(aabb_from_box(compose_pose(ep, (cx, cy, cz, 0.0, 0.0, 0.0)), sz))
         if aabbs:
             break
     return merge_aabbs(aabbs)
@@ -237,30 +271,43 @@ def _check_duplicate_names(world: ET.Element, issues: list[Issue]) -> None:
                 seen.add(name)
 
 
-def _check_inertials(world: ET.Element, issues: list[Issue]) -> None:
-    """Validate <inertial> blocks on non-static models for physics stability."""
-    for model in world.findall("model"):
-        mname = model.attrib.get("name", "<unnamed>")
+def _walk_dynamic_models(parent: ET.Element, prefix: str = "") -> list[tuple[str, ET.Element]]:
+    """Collect non-static models recursively, skipping subtrees under static ancestors."""
+    out: list[tuple[str, ET.Element]] = []
+    for model in parent.findall("model"):
         is_static = (model.findtext("static") or "").strip().lower() in ("1", "true")
         if is_static:
             continue
+        name = model.attrib.get("name", "<unnamed>")
+        full = f"{prefix}/{name}" if prefix else name
+        out.append((full, model))
+        out.extend(_walk_dynamic_models(model, full))
+    return out
+
+
+def _check_inertials(world: ET.Element, issues: list[Issue]) -> None:
+    """Validate <inertial> blocks on non-static models (including nested) for physics stability."""
+    for mname, model in _walk_dynamic_models(world):
         for link in model.findall("link"):
             lname = link.attrib.get("name", "<link>")
             inertial = link.find("inertial")
             if inertial is None:
                 continue
             mass_txt = inertial.findtext("mass")
-            if mass_txt is not None:
+            if mass_txt is None or not mass_txt.strip():
+                issues.append(Issue("BAD_INERTIA", f"{mname}/{lname}: missing <mass> in <inertial>"))
+            else:
                 try:
                     mass = float(mass_txt.strip())
                 except ValueError:
                     issues.append(Issue("BAD_INERTIA", f"{mname}/{lname}: non-numeric mass '{mass_txt}'"))
-                    continue
-                if mass <= 0.0:
-                    issues.append(Issue("BAD_INERTIA", f"{mname}/{lname}: mass must be > 0 (got {mass})"))
+                else:
+                    if not math.isfinite(mass) or mass <= 0.0:
+                        issues.append(Issue("BAD_INERTIA", f"{mname}/{lname}: mass must be finite and > 0 (got {mass})"))
 
             inertia = inertial.find("inertia")
             if inertia is None:
+                issues.append(Issue("BAD_INERTIA", f"{mname}/{lname}: missing <inertia> in <inertial>"))
                 continue
             try:
                 ixx = float(inertia.findtext("ixx") or 0.0)
@@ -273,32 +320,30 @@ def _check_inertials(world: ET.Element, issues: list[Issue]) -> None:
                 issues.append(Issue("BAD_INERTIA", f"{mname}/{lname}: non-numeric inertia tensor"))
                 continue
 
-            # Sylvester's criterion for symmetric 3x3 positive-definite matrix
-            d1 = ixx
-            d2 = ixx * iyy - ixy * ixy
-            d3 = (
-                ixx * (iyy * izz - iyz * iyz)
-                - ixy * (ixy * izz - iyz * ixz)
-                + ixz * (ixy * iyz - iyy * ixz)
+            entries = (ixx, iyy, izz, ixy, ixz, iyz)
+            if not all(math.isfinite(v) for v in entries):
+                issues.append(Issue("BAD_INERTIA", f"{mname}/{lname}: non-finite inertia tensor entry"))
+                continue
+
+            mat = np.array(
+                [[ixx, ixy, ixz], [ixy, iyy, iyz], [ixz, iyz, izz]],
+                dtype=np.float64,
             )
-            if d1 <= 0.0 or iyy <= 0.0 or izz <= 0.0 or d2 <= 0.0 or d3 <= 0.0:
+            e0, e1, e2 = (float(v) for v in np.linalg.eigvalsh(mat))
+            if e0 <= 0.0:
                 issues.append(
                     Issue(
                         "BAD_INERTIA",
                         f"{mname}/{lname}: inertia tensor is not positive-definite "
-                        f"(ixx={ixx}, iyy={iyy}, izz={izz})",
+                        f"(min_eig={e0:.4g}, ixx={ixx}, iyy={iyy}, izz={izz})",
                     )
                 )
-            elif (
-                ixx + iyy < izz - 1e-6
-                or ixx + izz < iyy - 1e-6
-                or iyy + izz < ixx - 1e-6
-            ):
+            elif e0 + e1 < e2 - 1e-6:
                 issues.append(
                     Issue(
                         "BAD_INERTIA",
                         f"{mname}/{lname}: principal moments violate triangle inequality "
-                        f"(ixx={ixx}, iyy={iyy}, izz={izz})",
+                        f"(eigs={e0:.4g}, {e1:.4g}, {e2:.4g})",
                     )
                 )
 
@@ -324,6 +369,7 @@ def audit_sdf(
     *,
     custom_extents: dict[str, tuple[float, float, float]] | None = None,
     strict_plugins: bool = False,
+    ignore_kinds: set[str] | None = None,
 ) -> AuditReport:
     """Run all static geometry, texture, Z-fighting, grounding, and clipping checks on an SDF."""
     path = Path(sdf_path).resolve()
@@ -399,10 +445,11 @@ def audit_sdf(
                 model_aabbs.append(bb)
 
                 if kind == "box":
-                    if size[2] <= 0.25 and max(size[0], size[1]) >= 1.2:
+                    wx, wy, wz = bb[1] - bb[0], bb[3] - bb[2], bb[5] - bb[4]
+                    if wz <= 0.25 and max(wx, wy) >= 1.2:
                         slabs.append((mname, vn, bb))
                         has_slab_or_wall = True
-                    elif size[2] >= 0.55 and min(size[0], size[1]) <= 0.30:
+                    elif wz >= 0.55 and min(wx, wy) <= 0.30:
                         walls.append((mname, vn, bb))
                         has_slab_or_wall = True
 
@@ -451,10 +498,11 @@ def audit_sdf(
                         )
                     )
 
-    # 4. Inspect <include> models: first discover any terrain heightmaps, then audit placed models
+    # 4. Inspect <include> models: discover terrain heightmaps and audit unique model.sdf assets
     includes = world.findall("include")
     terrain_include_indices: set[int] = set()
     resolved_include_sdfs: dict[int, Path] = {}
+    audited_include_sdfs: set[Path] = set()
 
     for idx, inc in enumerate(includes):
         uri = (inc.findtext("uri") or "").strip()
@@ -463,6 +511,16 @@ def audit_sdf(
         model_sdf = _find_model_sdf(res_path) if res_path is not None else None
         if model_sdf is not None:
             resolved_include_sdfs[idx] = model_sdf
+            if model_sdf not in audited_include_sdfs:
+                audited_include_sdfs.add(model_sdf)
+                try:
+                    inc_root = ET.parse(model_sdf).getroot()
+                except (ET.ParseError, OSError):
+                    pass
+                else:
+                    _check_missing_textures(inc_root, model_sdf.parent, issues)
+                    _check_missing_meshes(inc_root, model_sdf.parent, issues)
+                    _check_inertials(inc_root, issues)
             hms, obs = _extract_terrain_from_include(model_sdf, pose)
             if hms:
                 heightmaps.extend(hms)
@@ -483,8 +541,9 @@ def audit_sdf(
         x, y, z, _, _, yaw = pose
         model_key = uri.rstrip("/").split("/")[-1]
 
-        # Determine model AABB: custom override > local SDF primitive geometry > fallback dict
+        # Determine model AABB: custom override > local SDF primitive/mesh geometry > fallback dict
         ibb: AABB
+        has_resolved_bb = False
         if custom_extents and (name in custom_extents or model_key in custom_extents):
             hx, hy, hz = custom_extents.get(name) or custom_extents[model_key]
             c, s = abs(math.cos(yaw)), abs(math.sin(yaw))
@@ -503,6 +562,7 @@ def audit_sdf(
                 )
                 world_center = compose_pose(pose, (*center_local, 0.0, 0.0, 0.0))
                 ibb = aabb_from_box(world_center, (sx, sy, sz))
+                has_resolved_bb = True
             else:
                 hx, hy, hz = extents_overrides.get(model_key, (0.35, 0.35, 0.50))
                 c, s = abs(math.cos(yaw)), abs(math.sin(yaw))
@@ -514,37 +574,39 @@ def audit_sdf(
             rx, ry = hx * c + hy * s, hx * s + hy * c
             ibb = (x - rx, x + rx, y - ry, y + ry, z + 0.04, z + 2.0 * hz)
 
+        z_ground = ibb[4] if has_resolved_bb else z
+
         # Grounding against slabs or heightmaps
         under_slabs = [
             sbb[5]
             for _, _, sbb in slabs
             if sbb[0] - 0.1 <= x <= sbb[1] + 0.1
             and sbb[2] - 0.1 <= y <= sbb[3] + 0.1
-            and sbb[5] <= z + 0.15
+            and sbb[5] <= z_ground + 0.15
         ]
         tz = _terrain_z_at(x, y)
 
         if under_slabs:
             zf = max(under_slabs)
-            if abs(z - zf) > 0.08:
+            if abs(z_ground - zf) > 0.08:
                 issues.append(
                     Issue(
                         "GROUNDING",
-                        f"{name} at ({x:.2f},{y:.2f},{z:.3f}) vs floor z={zf:.3f} (dz={z - zf:+.3f}m)",
+                        f"{name} at ({x:.2f},{y:.2f},{z_ground:.3f}) vs floor z={zf:.3f} (dz={z_ground - zf:+.3f}m)",
                     )
                 )
         elif tz is not None:
-            dz = z - tz
+            dz = z_ground - tz
             if dz < -0.05 or dz > 0.15:
                 issues.append(
                     Issue(
                         "GROUNDING",
-                        f"{name} ({model_key}) at ({x:.2f},{y:.2f},{z:.3f}) vs terrain z={tz:.3f} (dz={dz:+.3f}m)",
+                        f"{name} ({model_key}) at ({x:.2f},{y:.2f},{z_ground:.3f}) vs terrain z={tz:.3f} (dz={dz:+.3f}m)",
                     )
                 )
         elif slabs:
             issues.append(
-                Issue("NO_FLOOR", f"{name} at ({x:.2f},{y:.2f},{z:.2f}) has no slab underneath")
+                Issue("NO_FLOOR", f"{name} at ({x:.2f},{y:.2f},{z_ground:.2f}) has no slab underneath")
             )
 
         # Wall clipping
@@ -615,6 +677,10 @@ def audit_sdf(
                     )
                 )
 
+    if ignore_kinds:
+        ignored = {k.strip().upper() for k in ignore_kinds if k.strip()}
+        issues = [iss for iss in issues if iss.kind.upper() not in ignored]
+
     return AuditReport(
         world_name=wname,
         sdf_path=str(path),
@@ -663,26 +729,39 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Flag missing core gz-sim world plugins (Physics, UserCommands, SceneBroadcaster)",
     )
+    ap.add_argument(
+        "--ignore",
+        action="append",
+        default=[],
+        help="Issue kind(s) to ignore (comma-separated or repeatable)",
+    )
     return ap
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    cfg = load_config(Path(args.config).expanduser() if args.config else None)
-    sdf_path, _ = resolve_target(args.target, cfg)
-
-    extents = dict(cfg.extents)
-    if args.extents:
-        extents.update(_load_extents_file(Path(args.extents).expanduser()))
-
+    ignored = {
+        part.strip().upper()
+        for entry in args.ignore
+        for part in entry.split(",")
+        if part.strip()
+    }
     try:
+        cfg = load_config(Path(args.config).expanduser() if args.config else None)
+        sdf_path, _ = resolve_target(args.target, cfg)
+
+        extents = dict(cfg.extents)
+        if args.extents:
+            extents.update(_load_extents_file(Path(args.extents).expanduser()))
+
         report = audit_sdf(
             sdf_path,
             custom_extents=extents or None,
             strict_plugins=args.strict_plugins,
+            ignore_kinds=ignored or None,
         )
-    except (FileNotFoundError, ET.ParseError, ValueError) as exc:
+    except (FileNotFoundError, ET.ParseError, OSError, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
 

@@ -113,29 +113,39 @@ def stitch_turntable(
             lines = []
             dur = 1.0 / max(1, fps)
             for fp in frame_paths:
-                lines.append(f"file '{Path(fp).resolve()}'\nduration {dur:.4f}\n")
-            lines.append(f"file '{Path(frame_paths[-1]).resolve()}'\n")
+                esc = str(Path(fp).resolve()).replace("'", "'\\''")
+                lines.append(f"file '{esc}'\nduration {dur:.4f}\n")
+            last_esc = str(Path(frame_paths[-1]).resolve()).replace("'", "'\\''")
+            lines.append(f"file '{last_esc}'\n")
             list_file.write_text("".join(lines), encoding="utf-8")
-            subprocess.run(
-                [
-                    ffmpeg,
-                    "-y",
-                    "-f",
-                    "concat",
-                    "-safe",
-                    "0",
-                    "-i",
-                    str(list_file),
-                    "-vf",
-                    f"scale={width}:-2:flags=lanczos",
-                    "-pix_fmt",
-                    "yuv420p",
-                    str(dest),
-                ],
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
+            try:
+                subprocess.run(
+                    [
+                        ffmpeg,
+                        "-y",
+                        "-f",
+                        "concat",
+                        "-safe",
+                        "0",
+                        "-i",
+                        str(list_file),
+                        "-vf",
+                        f"scale={width}:-2:flags=lanczos",
+                        "-pix_fmt",
+                        "yuv420p",
+                        str(dest),
+                    ],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=120.0,
+                )
+            except subprocess.CalledProcessError as exc:
+                err = (exc.stderr or "").strip()
+                raise RuntimeError(f"gzcam: ffmpeg failed ({exc.returncode}): {err}") from exc
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError("gzcam: ffmpeg timed out after 120s") from exc
         finally:
             if list_file.exists():
                 list_file.unlink()

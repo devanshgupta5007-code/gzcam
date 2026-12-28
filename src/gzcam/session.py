@@ -121,17 +121,47 @@ def get_world_name(sdf_path: str | Path | None) -> str:
     return "default"
 
 
-def inject_headless_camera(sdf_path: str | Path, out_path: str | Path) -> Path:
-    """Write a copy of `sdf_path` with a headless camera sensor model injected."""
+def inject_headless_camera(
+    sdf_path: str | Path,
+    out_path: str | Path,
+    *,
+    width: int = 960,
+    height: int = 640,
+    fov: float = 1.047,
+    render_engine: str = "ogre2",
+) -> Path:
+    """Write a copy of `sdf_path` with a sensors plugin and headless camera sensor injected."""
     tree = ET.parse(sdf_path)
     root = tree.getroot()
     world = root.find("world")
     if world is None:
         raise ValueError(f"gzcam: SDF {sdf_path} has no <world> element")
 
+    has_sensors = any(
+        "sensors" in (p.attrib.get("filename", "") + " " + p.attrib.get("name", "")).lower()
+        for p in world.findall("plugin")
+    )
+    if not has_sensors:
+        plugin_el = ET.Element(
+            "plugin",
+            {"filename": "gz-sim-sensors-system", "name": "gz::sim::systems::Sensors"},
+        )
+        ET.SubElement(plugin_el, "render_engine").text = str(render_engine)
+        world.append(plugin_el)
+
     existing = [m.attrib.get("name") for m in world.findall("model")]
     if HEADLESS_SENSOR_MODEL not in existing:
-        world.append(ET.fromstring(_HEADLESS_CAMERA_XML))
+        cam_el = ET.fromstring(_HEADLESS_CAMERA_XML)
+        fov_el = cam_el.find(".//horizontal_fov")
+        w_el = cam_el.find(".//image/width")
+        h_el = cam_el.find(".//image/height")
+        if fov_el is not None:
+            fov_el.text = f"{float(fov):g}"
+        if w_el is not None:
+            w_el.text = str(int(width))
+        if h_el is not None:
+            h_el.text = str(int(height))
+        world.append(cam_el)
 
     dest = Path(out_path)
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -323,15 +353,84 @@ def has_headless_camera_topic(
         return False
 
 
+_C_ESCAPES = {
+    "a": 7,
+    "b": 8,
+    "f": 12,
+    "n": 10,
+    "r": 13,
+    "t": 9,
+    "v": 11,
+    "\\": 92,
+    '"': 34,
+    "'": 39,
+}
+
+
+def _decode_pb_bytes(text: str) -> bytes | None:
+    """Linearly decode one or more adjacent protobuf text-format byte-string literals."""
+    m = re.search(r'(?<!\w)data:\s*(?=["\'])', text)
+    if not m:
+        return None
+    i = m.end()
+    n = len(text)
+    out = bytearray()
+    saw_literal = False
+
+    while i < n:
+        while i < n and text[i] in " \t\r\n":
+            i += 1
+        if i >= n or text[i] not in ('"', "'"):
+            break
+        quote = text[i]
+        i += 1
+        saw_literal = True
+        while i < n and text[i] != quote:
+            ch = text[i]
+            if ch != "\\":
+                out.append(ord(ch) & 0xFF)
+                i += 1
+                continue
+            i += 1
+            if i >= n:
+                break
+            esc = text[i]
+            if esc in "01234567":
+                oct_digits = esc
+                i += 1
+                while len(oct_digits) < 3 and i < n and text[i] in "01234567":
+                    oct_digits += text[i]
+                    i += 1
+                out.append(int(oct_digits, 8) & 0xFF)
+            elif esc in ("x", "X"):
+                i += 1
+                hex_digits = ""
+                while len(hex_digits) < 2 and i < n and text[i] in "0123456789abcdefABCDEF":
+                    hex_digits += text[i]
+                    i += 1
+                if hex_digits:
+                    out.append(int(hex_digits, 16) & 0xFF)
+            elif esc in _C_ESCAPES:
+                out.append(_C_ESCAPES[esc])
+                i += 1
+            else:
+                out.append(ord(esc) & 0xFF)
+                i += 1
+        if i < n and text[i] == quote:
+            i += 1
+    return bytes(out) if saw_literal else None
+
+
 def capture_headless_frame(
     state: dict[str, Any],
     out_path: str | Path,
     *,
+    topic: str = HEADLESS_IMAGE_TOPIC,
     launcher_override: list[str] | None = None,
 ) -> str:
-    """Grab one RGB frame from `/gzcam/image` in headless mode and save as PNG."""
+    """Grab one frame from a Gazebo image topic and save as PNG."""
     launcher = launcher_override if launcher_override is not None else state.get("launcher") or []
-    cmd = build_gz_cmd(launcher, "topic", "-e", "-n", "1", "-t", HEADLESS_IMAGE_TOPIC)
+    cmd = build_gz_cmd(launcher, "topic", "-e", "-n", "1", "-t", topic)
     env = os.environ.copy()
     if state.get("partition"):
         env["GZ_PARTITION"] = str(state["partition"])
@@ -345,29 +444,57 @@ def capture_headless_frame(
         timeout=10.0,
     )
     if proc.returncode != 0 or not proc.stdout:
-        raise RuntimeError(
-            f"gzcam: failed to read headless image from {HEADLESS_IMAGE_TOPIC}."
-        )
+        raise RuntimeError(f"gzcam: failed to read image frame from {topic}.")
 
     text = proc.stdout.decode("latin1")
     wm = re.search(r"\bwidth:\s*(\d+)", text)
     hm = re.search(r"\bheight:\s*(\d+)", text)
-    dm = re.search(r'data:\s*"((?:[^"\\]|\\.)*)"', text)
-    if not (wm and hm and dm):
-        raise RuntimeError("gzcam: could not parse gz.msgs.Image frame from headless topic.")
+    raw_bytes = _decode_pb_bytes(text)
+    if not (wm and hm and raw_bytes is not None):
+        raise RuntimeError("gzcam: could not parse gz.msgs.Image frame from topic.")
 
     w, h = int(wm.group(1)), int(hm.group(1))
-    # Decode protobuf text-format octal/escape byte string
-    raw_bytes = dm.group(1).encode("latin1").decode("unicode_escape").encode("latin1")
-    expected = w * h * 3
-    if len(raw_bytes) < expected:
-        raise RuntimeError(
-            f"gzcam: headless image payload too short ({len(raw_bytes)} < {expected})."
-        )
-    arr = np.frombuffer(raw_bytes[:expected], dtype=np.uint8).reshape((h, w, 3))
+    if w <= 0 or h <= 0:
+        raise RuntimeError(f"gzcam: invalid image dimensions {w}x{h}.")
+
+    fmt_m = re.search(r"\bpixel_format_type:\s*(\w+)", text)
+    fmt = fmt_m.group(1).upper() if fmt_m else "RGB_INT8"
+
     dest = Path(out_path)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    Image.fromarray(arr, mode="RGB").save(dest)
+    if fmt == "RGBA_INT8":
+        expected = w * h * 4
+        if len(raw_bytes) < expected:
+            raise RuntimeError(f"gzcam: image payload too short ({len(raw_bytes)} < {expected}).")
+        arr = np.frombuffer(raw_bytes[:expected], dtype=np.uint8).reshape((h, w, 4))
+        Image.fromarray(arr, mode="RGBA").save(dest)
+    elif fmt == "L_INT8":
+        expected = w * h
+        if len(raw_bytes) < expected:
+            raise RuntimeError(f"gzcam: image payload too short ({len(raw_bytes)} < {expected}).")
+        arr = np.frombuffer(raw_bytes[:expected], dtype=np.uint8).reshape((h, w))
+        Image.fromarray(arr, mode="L").save(dest)
+    elif fmt == "R_FLOAT32":
+        expected = w * h * 4
+        if len(raw_bytes) < expected:
+            raise RuntimeError(f"gzcam: depth payload too short ({len(raw_bytes)} < {expected}).")
+        depth = np.frombuffer(raw_bytes[:expected], dtype="<f4").reshape((h, w))
+        finite = np.isfinite(depth)
+        norm = np.zeros_like(depth, dtype=np.uint8)
+        if np.any(finite):
+            dmin = float(depth[finite].min())
+            dmax = float(depth[finite].max())
+            if dmax > dmin:
+                norm[finite] = np.clip(
+                    (depth[finite] - dmin) / (dmax - dmin) * 255.0, 0, 255
+                ).astype(np.uint8)
+        Image.fromarray(norm, mode="L").save(dest)
+    else:
+        expected = w * h * 3
+        if len(raw_bytes) < expected:
+            raise RuntimeError(f"gzcam: image payload too short ({len(raw_bytes)} < {expected}).")
+        arr = np.frombuffer(raw_bytes[:expected], dtype=np.uint8).reshape((h, w, 3))
+        Image.fromarray(arr, mode="RGB").save(dest)
     return str(dest)
 
 
@@ -381,6 +508,10 @@ def open_session(
     cwd_override: str | None = None,
     timeout: float = 35.0,
     headless: bool = False,
+    width: int = 960,
+    height: int = 640,
+    fov: float = 1.047,
+    render_engine: str = "ogre2",
 ) -> dict[str, Any]:
     """Start a persistent Gazebo session for an SDF file or configured profile."""
     close_session(quiet=True)
@@ -408,7 +539,21 @@ def open_session(
 
     launch_sdf = sdf
     if headless:
-        launch_sdf = str(inject_headless_camera(sdf, shot_dir / f"headless_{Path(sdf).name}"))
+        sdf_parent = str(Path(sdf).parent)
+        existing_rp = env.get("GZ_SIM_RESOURCE_PATH", "")
+        env["GZ_SIM_RESOURCE_PATH"] = (
+            f"{sdf_parent}{os.pathsep}{existing_rp}" if existing_rp else sdf_parent
+        )
+        launch_sdf = str(
+            inject_headless_camera(
+                sdf,
+                shot_dir / f"headless_{Path(sdf).name}",
+                width=width,
+                height=height,
+                fov=fov,
+                render_engine=render_engine,
+            )
+        )
 
     if prof and prof.cmd and not headless:
         launch_cmd = [*launcher, *prof.cmd]
@@ -430,32 +575,38 @@ def open_session(
         )
 
     win: str | None = None
+    win_seen_at: float | None = None
     ready = False
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if proc.poll() is not None:
+            restore_workspace(prev_ws)
             raise RuntimeError(
                 f"gzcam: Gazebo exited early (code {proc.returncode}). See {log_path}"
             )
         if headless:
             if has_headless_camera_topic(launcher, part, cwd=cwd):
-                time.sleep(1.0)
+                time.sleep(0.5)
                 ready = True
                 break
         else:
-            win = find_gz_window(ws) or find_gz_window()
-            if win:
-                time.sleep(3.5)
-                ready = True
-                break
             if has_gui_camera_service(launcher, part, cwd=cwd):
+                win = find_gz_window(ws) or find_gz_window()
                 time.sleep(1.5)
                 ready = True
                 break
-        time.sleep(1.0)
+            win = find_gz_window(ws) or find_gz_window()
+            if win:
+                if win_seen_at is None:
+                    win_seen_at = time.monotonic()
+                elif time.monotonic() - win_seen_at >= 3.5:
+                    ready = True
+                    break
+        time.sleep(0.25)
 
     if not ready:
         close_session_pid(proc.pid)
+        restore_workspace(prev_ws)
         raise TimeoutError(
             f"gzcam: timed out after {timeout:.0f}s waiting for Gazebo. See {log_path}"
         )
@@ -463,6 +614,7 @@ def open_session(
     state: dict[str, Any] = {
         "target": target,
         "sdf": sdf,
+        "launch_sdf": launch_sdf,
         "world_name": world_name,
         "headless": headless,
         "ws": str(ws) if (ws is not None and not headless) else None,
@@ -512,15 +664,24 @@ def close_session(*, quiet: bool = False) -> bool:
 
     # If launched via a container wrapper (Docker/Distrobox), the inner `gz sim`
     # may live in a separate PID namespace and survive host killpg.
-    if st.get("launcher") and find_gz_window(st.get("ws")):
-        sdf_name = Path(st["sdf"]).name if st.get("sdf") else "gz sim"
-        subprocess.run(
-            [*st["launcher"], "pkill", "-f", sdf_name],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-            timeout=5.0,
-        )
+    if st.get("launcher") and (st.get("headless") or find_gz_window(st.get("ws"))):
+        target_pat = st.get("launch_sdf") or st.get("sdf")
+        if target_pat:
+            pattern = f"gz sim.*{re.escape(str(target_pat))}"
+        elif st.get("partition"):
+            pattern = f"gz sim.*{re.escape(str(st['partition']))}"
+        else:
+            pattern = "gz sim"
+        try:
+            subprocess.run(
+                [*st["launcher"], "pkill", "-f", pattern],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=5.0,
+            )
+        except (subprocess.SubprocessError, OSError):
+            pass
         time.sleep(0.8)
         closed = True
 
@@ -598,14 +759,18 @@ def move_camera(
     if state.get("partition"):
         env["GZ_PARTITION"] = str(state["partition"])
 
-    subprocess.run(
+    proc = subprocess.run(
         cmd,
         env=env,
         cwd=state.get("cwd") or None,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
         check=False,
+        timeout=8.0,
     )
+    if proc.returncode != 0 or "false" in (proc.stdout or "").lower():
+        detail = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(f"gzcam: failed to move camera ({proc.returncode}): {detail}")
     state["last_cam"] = list(cam)
     state["last_tgt"] = list(tgt)
     save_state(state)

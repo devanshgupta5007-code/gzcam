@@ -7,6 +7,7 @@ import subprocess
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+from gzcam.config import sanitize_name
 from gzcam.session import build_gz_cmd
 
 _PREVIEW_WORLD_TEMPLATE = """<?xml version="1.0" ?>
@@ -50,7 +51,7 @@ def _expand_xacro(xacro_path: Path, out_urdf: Path, launcher: list[str] | None =
         raise RuntimeError(
             "gzcam: `xacro` command not found. Pass --launcher with your ROS 2 environment or convert to .urdf first."
         )
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=30.0)
     if proc.returncode != 0 or not proc.stdout.strip():
         raise RuntimeError(f"gzcam: xacro failed ({proc.returncode}): {proc.stderr.strip()}")
     out_urdf.write_text(proc.stdout, encoding="utf-8")
@@ -63,12 +64,14 @@ def _urdf_to_sdf_model_xml(
 ) -> tuple[str, str]:
     """Convert a URDF file to an SDF <model> XML block and return (model_xml, model_name)."""
     cmd = build_gz_cmd(launcher, "sdf", "-p", str(urdf_path))
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=30.0)
     if proc.returncode != 0 or "<model" not in proc.stdout:
         raise RuntimeError(
             f"gzcam: `gz sdf -p` failed for {urdf_path}: {proc.stderr.strip() or proc.stdout.strip()}"
         )
-    root = ET.fromstring(proc.stdout)
+    xml_start = proc.stdout.find("<sdf")
+    xml_text = proc.stdout[xml_start:] if xml_start != -1 else proc.stdout
+    root = ET.fromstring(xml_text)
     model = root.find("model")
     if model is None:
         raise RuntimeError(f"gzcam: no <model> element produced from {urdf_path}")
@@ -96,7 +99,10 @@ def build_preview_world(
     suffixes = "".join(src.suffixes).lower()
 
     if suffixes.endswith(".xacro"):
-        urdf_path = _expand_xacro(src, dest_dir / f"{src.stem}.urdf", launcher=launcher)
+        base_name = src.name.removesuffix(".xacro")
+        if not base_name.lower().endswith(".urdf"):
+            base_name = f"{Path(base_name).stem}.urdf"
+        urdf_path = _expand_xacro(src, dest_dir / base_name, launcher=launcher)
         model_xml, model_name = _urdf_to_sdf_model_xml(urdf_path, launcher=launcher)
     elif src.suffix.lower() == ".urdf":
         model_xml, model_name = _urdf_to_sdf_model_xml(src, launcher=launcher)
@@ -115,6 +121,6 @@ def build_preview_world(
     else:
         raise ValueError(f"gzcam: unsupported preview file type '{src.name}' (use .urdf, .xacro, or .sdf)")
 
-    world_sdf = dest_dir / f"preview_{model_name}.sdf"
+    world_sdf = dest_dir / f"preview_{sanitize_name(model_name, 'model')}.sdf"
     world_sdf.write_text(_PREVIEW_WORLD_TEMPLATE.format(model_xml=model_xml), encoding="utf-8")
     return world_sdf, model_name

@@ -6,8 +6,11 @@ import argparse
 import json
 import math
 import os
+import subprocess
 import sys
+import tempfile
 import time
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from gzcam import __version__
@@ -18,6 +21,7 @@ from gzcam.config import (
     load_config,
     parse_cmd_value,
     resolve_target,
+    sanitize_name,
 )
 from gzcam.geometry import parse_sdf_entities
 from gzcam.publish import (
@@ -29,6 +33,7 @@ from gzcam.publish import (
 )
 from gzcam.session import (
     capture,
+    capture_headless_frame,
     close_session,
     control_world,
     get_live_entity_pose,
@@ -74,6 +79,9 @@ def cmd_open(args: argparse.Namespace, cfg: GzcamConfig) -> int:
         cwd_override=args.cwd,
         timeout=args.timeout,
         headless=args.headless,
+        width=args.width,
+        height=args.height,
+        fov=args.fov,
     )
     mode = "headless" if st.get("headless") else "gui"
     print(
@@ -167,32 +175,36 @@ def cmd_orbit(args: argparse.Namespace, cfg: GzcamConfig) -> int:
     tz = ez + args.zoff
     er = math.radians(args.elev)
     d_xy = args.dist * math.cos(er)
+    keep_frames = bool(getattr(args, "keep_frames", False))
 
     tiles = []
-    for yaw_deg in (0, 90, 180, 270):
-        yr = math.radians(yaw_deg)
-        cam = (ex + d_xy * math.cos(yr), ey + d_xy * math.sin(yr), tz + args.dist * math.sin(er))
-        move_camera(
-            st,
-            cam,
-            (ex, ey, tz),
-            settle_time=cfg.settle_time,
-            launcher_override=_launcher_arg(args),
-        )
-        p = capture(
-            st,
-            backend_override=args.backend,
-            launcher_override=_launcher_arg(args),
-            crop_sidebar=_crop_flag(args, cfg),
-        )
-        with Image.open(p) as raw_im:
-            im = raw_im.convert("RGB").resize((640, 420), Image.Resampling.LANCZOS)
-        draw = ImageDraw.Draw(im)
-        label = f"{resolved}  yaw={yaw_deg} deg"
-        box_w = max(210, 8 * len(label) + 16)
-        draw.rectangle((0, 0, box_w, 28), fill=(18, 22, 28))
-        draw.text((10, 7), label, fill=(245, 245, 245))
-        tiles.append(im)
+    with tempfile.TemporaryDirectory(prefix="gzcam_orbit_") as tmpdir:
+        for yaw_deg in (0, 90, 180, 270):
+            yr = math.radians(yaw_deg)
+            cam = (ex + d_xy * math.cos(yr), ey + d_xy * math.sin(yr), tz + args.dist * math.sin(er))
+            move_camera(
+                st,
+                cam,
+                (ex, ey, tz),
+                settle_time=cfg.settle_time,
+                launcher_override=_launcher_arg(args),
+            )
+            frame_out = None if keep_frames else str(Path(tmpdir) / f"yaw_{yaw_deg}.png")
+            p = capture(
+                st,
+                frame_out,
+                backend_override=args.backend,
+                launcher_override=_launcher_arg(args),
+                crop_sidebar=_crop_flag(args, cfg),
+            )
+            with Image.open(p) as raw_im:
+                im = raw_im.convert("RGB").resize((640, 420), Image.Resampling.LANCZOS)
+            draw = ImageDraw.Draw(im)
+            label = f"{resolved}  yaw={yaw_deg} deg"
+            box_w = max(210, 8 * len(label) + 16)
+            draw.rectangle((0, 0, box_w, 28), fill=(18, 22, 28))
+            draw.text((10, 7), label, fill=(245, 245, 245))
+            tiles.append(im)
 
     sheet = Image.new("RGB", (1280, 840))
     for i, im in enumerate(tiles):
@@ -200,7 +212,8 @@ def cmd_orbit(args: argparse.Namespace, cfg: GzcamConfig) -> int:
 
     shot_dir = get_shot_dir()
     shot_dir.mkdir(parents=True, exist_ok=True)
-    outp = args.out or str(shot_dir / f"orbit_{resolved}_{int(time.time())}.png")
+    safe_resolved = sanitize_name(resolved, "entity")
+    outp = args.out or str(shot_dir / f"orbit_{safe_resolved}_{int(time.time())}.png")
     Path(outp).parent.mkdir(parents=True, exist_ok=True)
     sheet.save(outp)
     print(outp)
@@ -240,6 +253,22 @@ def cmd_shot(args: argparse.Namespace, cfg: GzcamConfig) -> int:
     return 0
 
 
+def cmd_topic_shot(args: argparse.Namespace, cfg: GzcamConfig) -> int:
+    st = load_state()
+    shot_dir = get_shot_dir()
+    shot_dir.mkdir(parents=True, exist_ok=True)
+    safe_topic = sanitize_name(args.topic.strip("/"), "topic")
+    dest = args.out or str(shot_dir / f"topic_{safe_topic}_{int(time.time() * 1000)}.png")
+    path = capture_headless_frame(
+        st,
+        dest,
+        topic=args.topic,
+        launcher_override=_launcher_arg(args),
+    )
+    print(path)
+    return 0
+
+
 def cmd_reload(args: argparse.Namespace, cfg: GzcamConfig) -> int:
     st = load_state()
     target = st.get("target") or st.get("sdf")
@@ -248,7 +277,8 @@ def cmd_reload(args: argparse.Namespace, cfg: GzcamConfig) -> int:
     last_cam = st.get("last_cam")
     last_tgt = st.get("last_tgt")
     ws = int(st["ws"]) if st.get("ws") is not None else None
-    launcher = _launcher_arg(args) or st.get("launcher")
+    cli_l = _launcher_arg(args)
+    launcher = cli_l if cli_l is not None else st.get("launcher")
     backend = args.backend or st.get("backend")
 
     st2 = open_session(
@@ -354,31 +384,36 @@ def cmd_spin(args: argparse.Namespace, cfg: GzcamConfig) -> int:
     tz = ez + args.zoff
     er = math.radians(args.elev)
     d_xy = args.dist * math.cos(er)
-    frames: list[str] = []
+    keep_frames = bool(getattr(args, "keep_frames", False))
     n = max(4, args.steps)
-    for i in range(n):
-        yaw_deg = 360.0 * i / n
-        yr = math.radians(yaw_deg)
-        cam = (ex + d_xy * math.cos(yr), ey + d_xy * math.sin(yr), tz + args.dist * math.sin(er))
-        move_camera(
-            st,
-            cam,
-            (ex, ey, tz),
-            settle_time=cfg.settle_time,
-            launcher_override=launcher,
-        )
-        p = capture(
-            st,
-            backend_override=args.backend,
-            launcher_override=launcher,
-            crop_sidebar=_crop_flag(args, cfg),
-        )
-        frames.append(p)
-
     shot_dir = get_shot_dir()
     shot_dir.mkdir(parents=True, exist_ok=True)
-    outp = args.out or str(shot_dir / f"spin_{resolved}_{int(time.time())}.gif")
-    result = stitch_turntable(frames, outp, fps=args.fps, width=args.width)
+    safe_resolved = sanitize_name(resolved, "entity")
+    outp = args.out or str(shot_dir / f"spin_{safe_resolved}_{int(time.time())}.gif")
+
+    with tempfile.TemporaryDirectory(prefix="gzcam_spin_") as tmpdir:
+        frames: list[str] = []
+        for i in range(n):
+            yaw_deg = 360.0 * i / n
+            yr = math.radians(yaw_deg)
+            cam = (ex + d_xy * math.cos(yr), ey + d_xy * math.sin(yr), tz + args.dist * math.sin(er))
+            move_camera(
+                st,
+                cam,
+                (ex, ey, tz),
+                settle_time=cfg.settle_time,
+                launcher_override=launcher,
+            )
+            frame_out = None if keep_frames else str(Path(tmpdir) / f"frame_{i:03d}.png")
+            p = capture(
+                st,
+                frame_out,
+                backend_override=args.backend,
+                launcher_override=launcher,
+                crop_sidebar=_crop_flag(args, cfg),
+            )
+            frames.append(p)
+        result = stitch_turntable(frames, outp, fps=args.fps, width=args.width)
     print(result)
     return 0
 
@@ -397,6 +432,9 @@ def cmd_preview(args: argparse.Namespace, cfg: GzcamConfig) -> int:
         backend_override=args.backend,
         timeout=args.timeout,
         headless=args.headless,
+        width=args.width,
+        height=args.height,
+        fov=args.fov,
     )
     orbit_args = argparse.Namespace(
         name=model_name,
@@ -407,11 +445,13 @@ def cmd_preview(args: argparse.Namespace, cfg: GzcamConfig) -> int:
         backend=args.backend,
         launcher=args.launcher,
         no_crop=args.no_crop,
+        keep_frames=False,
     )
-    rc = cmd_orbit(orbit_args, cfg)
-    if not args.keep_open:
-        close_session(quiet=True)
-    return rc
+    try:
+        return cmd_orbit(orbit_args, cfg)
+    finally:
+        if not args.keep_open:
+            close_session(quiet=True)
 
 
 def cmd_batch(args: argparse.Namespace, cfg: GzcamConfig) -> int:
@@ -424,7 +464,7 @@ def cmd_batch(args: argparse.Namespace, cfg: GzcamConfig) -> int:
     saved: list[str] = []
 
     for idx, v in enumerate(views):
-        vname = str(v.get("name") or f"view_{idx:02d}")
+        vname = sanitize_name(str(v.get("name") or f"view_{idx:02d}"), f"view_{idx:02d}")
         mode = str(v.get("mode") or "look")
         dest = str(out_dir / f"{vname}.png")
         if mode == "look":
@@ -543,10 +583,11 @@ def cmd_marker(args: argparse.Namespace, cfg: GzcamConfig) -> int:
         color=args.color,
         label=args.label,
         clear=args.clear,
+        delete_id=args.delete,
         launcher_override=_effective_launcher(args, cfg),
     )
     print(json.dumps(res, indent=2))
-    return 0
+    return 0 if res.get("ok", True) else 1
 
 
 def cmd_watch(args: argparse.Namespace, cfg: GzcamConfig) -> int:
@@ -625,6 +666,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--version", action="version", version=f"gzcam {__version__}")
     ap.add_argument("--config", help="Path to custom config.toml")
+    ap.add_argument("--session", default=None, help="Named session state slot (sets GZCAM_SESSION)")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p = sub.add_parser("open", help="Start a persistent Gazebo session for an SDF world or profile")
@@ -634,6 +676,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--backend", choices=VALID_BACKENDS, default=None, help="Screenshot backend")
     p.add_argument("--cwd", default=None, help="Working directory for Gazebo process")
     p.add_argument("--timeout", type=float, default=35.0, help="Startup timeout in seconds")
+    p.add_argument("--width", type=int, default=960, help="Headless camera width in pixels")
+    p.add_argument("--height", type=int, default=640, help="Headless camera height in pixels")
+    p.add_argument("--fov", type=float, default=1.047, help="Headless camera horizontal FOV (rad)")
     p.add_argument(
         "--headless",
         action="store_true",
@@ -673,6 +718,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dist", type=float, default=2.8, help="Camera distance in meters")
     p.add_argument("--elev", type=float, default=22.0, help="Elevation angle in degrees")
     p.add_argument("--zoff", type=float, default=0.55, help="Vertical target offset in meters")
+    p.add_argument("--keep-frames", action="store_true", help="Keep intermediate tile PNGs")
     _add_capture_flags(p)
     p.set_defaults(fn=cmd_orbit)
 
@@ -687,6 +733,12 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("shot", help="Capture current view without moving camera")
     _add_capture_flags(p)
     p.set_defaults(fn=cmd_shot)
+
+    p = sub.add_parser("topic-shot", help="Capture one frame from a Gazebo image/depth topic")
+    p.add_argument("topic", help="Gazebo topic name (e.g. /camera/image)")
+    p.add_argument("--out", help="Output PNG file path")
+    p.add_argument("--launcher", default=None, help="Wrapper command prefix for gz")
+    p.set_defaults(fn=cmd_topic_shot)
 
     p = sub.add_parser("reload", help="Restart current world and restore last camera pose")
     _add_capture_flags(p)
@@ -722,6 +774,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dist", type=float, default=2.8, help="Camera distance in meters")
     p.add_argument("--elev", type=float, default=22.0, help="Elevation angle in degrees")
     p.add_argument("--zoff", type=float, default=0.55, help="Vertical target offset in meters")
+    p.add_argument("--keep-frames", action="store_true", help="Keep intermediate frame PNGs")
     _add_capture_flags(p)
     p.set_defaults(fn=cmd_spin)
 
@@ -732,6 +785,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--zoff", type=float, default=0.45, help="Vertical target offset in meters")
     p.add_argument("--ws", type=int, default=None, help="Optional Hyprland workspace number")
     p.add_argument("--timeout", type=float, default=35.0, help="Startup timeout in seconds")
+    p.add_argument("--width", type=int, default=960, help="Headless camera width in pixels")
+    p.add_argument("--height", type=int, default=640, help="Headless camera height in pixels")
+    p.add_argument("--fov", type=float, default=1.047, help="Headless camera horizontal FOV (rad)")
     p.add_argument("--headless", action="store_true", help="Run preview in headless mode")
     p.add_argument("--keep-open", action="store_true", help="Leave Gazebo open after capturing")
     _add_capture_flags(p)
@@ -826,6 +882,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--color", default="red", help=f"Marker color ({', '.join(COLOR_MAP)} or r,g,b)")
     p.add_argument("--scale", type=float, default=0.25, help="Marker size in meters")
     p.add_argument("--label", default=None, help="Optional floating text label")
+    p.add_argument("--delete", type=int, default=None, help="Delete a single marker by ID")
     p.add_argument("--clear", action="store_true", help="Clear all gzcam markers in Gazebo")
     p.add_argument("--launcher", default=None, help="Wrapper command prefix for gz")
     p.set_defaults(fn=cmd_marker)
@@ -836,10 +893,21 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    cfg = load_config(Path(args.config).expanduser() if args.config else None)
+    if args.session:
+        os.environ["GZCAM_SESSION"] = args.session
     try:
+        cfg = load_config(Path(args.config).expanduser() if args.config else None)
         return int(args.fn(args, cfg) or 0)
-    except (FileNotFoundError, RuntimeError, TimeoutError, ValueError) as exc:
+    except (
+        FileNotFoundError,
+        IsADirectoryError,
+        RuntimeError,
+        TimeoutError,
+        subprocess.TimeoutExpired,
+        ET.ParseError,
+        OSError,
+        ValueError,
+    ) as exc:
         print(str(exc), file=sys.stderr)
         return 1
 

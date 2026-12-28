@@ -49,10 +49,10 @@ license: MIT
    ```
    Inspect any captured incident screenshot, edit the SDF/URDF/controller, re-run `gzcheck`, call `gzcam reload`, and re-run `gzcam watch` until clean.
 
-5. **Iterate and visually diff**:
+6. **Iterate and visually diff**:
    After editing the SDF, run `gzcam reload --out after.png` and `gzcam diff before.png after.png --out diff.png`.
 
-6. **Close cleanly when done**:
+7. **Close cleanly when done**:
    ```bash
    gzcam close
    ```

@@ -171,3 +171,99 @@ def test_heightmap_grounding_and_custom_extents(tmp_path: Path, capsys):
     assert out["issue_count"] == 1
     assert out["issues"][0]["kind"] == "GROUNDING"
     assert "sunk_prop" in out["issues"][0]["message"]
+
+
+def test_nested_inertials_and_static_ancestor_skip(tmp_path: Path):
+    sdf = tmp_path / "inertials.sdf"
+    sdf.write_text(
+        """<sdf version="1.9"><world name="w">
+        <model name="static_parent">
+          <static>true</static>
+          <model name="nested_in_static">
+            <link name="l"><inertial><mass>0</mass></inertial></link>
+          </model>
+        </model>
+        <model name="dyn_parent">
+          <model name="missing_fields">
+            <link name="l"><inertial/></link>
+          </model>
+          <model name="bad_eig">
+            <link name="l"><inertial>
+              <mass>1.0</mass>
+              <inertia><ixx>1</ixx><iyy>1</iyy><izz>1</izz><ixy>1.5</ixy><ixz>0</ixz><iyz>0</iyz></inertia>
+            </inertial></link>
+          </model>
+          <model name="nan_mass">
+            <link name="l"><inertial>
+              <mass>nan</mass>
+              <inertia><ixx>1</ixx><iyy>1</iyy><izz>1</izz><ixy>0</ixy><ixz>0</ixz><iyz>0</iyz></inertia>
+            </inertial></link>
+          </model>
+        </model>
+        </world></sdf>""",
+        encoding="utf-8",
+    )
+    report = audit_sdf(sdf)
+    msgs = [i.message for i in report.issues if i.kind == "BAD_INERTIA"]
+    assert not any("nested_in_static" in m for m in msgs)
+    assert any("missing_fields/l: missing <mass>" in m for m in msgs)
+    assert any("missing_fields/l: missing <inertia>" in m for m in msgs)
+    assert any("bad_eig/l" in m for m in msgs)
+    assert any("nan_mass/l" in m for m in msgs)
+
+
+def test_rotated_box_classification_mesh_include_audit_and_ignore(tmp_path: Path):
+    inc_dir = tmp_path / "mesh_prop"
+    inc_dir.mkdir()
+    (inc_dir / "box.obj").write_text(
+        "v -0.2 -0.2 0.1\nv 0.2 0.2 0.9\n",
+        encoding="utf-8",
+    )
+    (inc_dir / "model.sdf").write_text(
+        """<sdf version="1.9"><model name="mesh_prop">
+          <pose>0 0 0.05 0 0 0</pose>
+          <link name="link">
+            <visual name="v">
+              <geometry><mesh><uri>box.obj</uri><scale>1 1 2</scale></mesh></geometry>
+              <material><pbr><metal><albedo_map>nope.png</albedo_map></metal></pbr></material>
+            </visual>
+          </link>
+        </model></sdf>""",
+        encoding="utf-8",
+    )
+    sdf = tmp_path / "world.sdf"
+    sdf.write_text(
+        f"""<sdf version="1.9"><world name="w">
+        <model name="room"><static>true</static><link name="link">
+          <visual name="rotated_slab">
+            <pose>0 0 -0.05 1.5707963 0 0</pose>
+            <geometry><box><size>10 0.1 10</size></box></geometry>
+          </visual>
+        </link></model>
+        <include><name>p1</name><uri>file://{inc_dir}</uri><pose>0 0 -0.25 0 0 0</pose></include>
+        <include><name>p2</name><uri>file://{inc_dir}</uri><pose>2 0 -0.25 0 0 0</pose></include>
+        </world></sdf>""",
+        encoding="utf-8",
+    )
+    # p1/p2 bottom z = -0.25 + (0.05 + 0.1*2) = 0.0 -> grounded!
+    report = audit_sdf(sdf)
+    assert report.slabs == 1
+    assert [i.kind for i in report.issues] == ["MISSING_TEX"]
+    assert report.issues[0].severity == "error"
+
+    ignored = audit_sdf(sdf, ignore_kinds={"missing_tex"})
+    assert ignored.issue_count == 0
+    assert check_main([str(sdf), "--ignore", "MISSING_TEX,Z_FIGHT"]) == 0
+
+
+def test_check_main_catches_bad_config_and_extents(tmp_path: Path, capsys):
+    bad_ext = tmp_path / "bad.json"
+    bad_ext.write_text("{not json", encoding="utf-8")
+    sdf = tmp_path / "w.sdf"
+    sdf.write_text('<sdf version="1.9"><world name="w"/></sdf>', encoding="utf-8")
+    assert check_main([str(sdf), "--extents", str(bad_ext)]) == 2
+    assert capsys.readouterr().err
+
+    bad_cfg = tmp_path / "bad.toml"
+    bad_cfg.write_text("= invalid toml", encoding="utf-8")
+    assert check_main([str(sdf), "--config", str(bad_cfg)]) == 2

@@ -191,3 +191,212 @@ def test_mcp_server_protocol():
     assert called["result"]["isError"] is False
     report = json.loads(called["result"]["content"][0]["text"])
     assert report["issue_count"] == 0
+
+
+def test_headless_plugin_injection_and_multiformat_pb_decode(tmp_path: Path):
+    import struct
+
+    injected = inject_headless_camera(
+        REPO_ROOT / "examples" / "demo_world.sdf",
+        tmp_path / "h.sdf",
+        width=320,
+        height=240,
+        fov=1.2,
+    )
+    root = ET.parse(injected).getroot()
+    plugins = [p.attrib.get("filename", "") for p in root.findall("world/plugin")]
+    assert "gz-sim-sensors-system" in plugins
+    assert root.findtext(".//image/width") == "320"
+    assert root.findtext(".//image/height") == "240"
+    assert root.findtext(".//horizontal_fov") == "1.2"
+
+    # Multi-line string literal with hex escape + RGBA_INT8
+    rgba_payload = b'width: 2\nheight: 1\npixel_format_type: RGBA_INT8\ndata: "\\xff\\x00\\x00\\xff"\n      "\\x00\\xff\\x00\\x80"\n'
+
+    class _Proc:
+        def __init__(self, stdout: bytes):
+            self.returncode = 0
+            self.stdout = stdout
+
+    out_rgba = tmp_path / "rgba.png"
+    with patch("gzcam.session.subprocess.run", return_value=_Proc(rgba_payload)):
+        capture_headless_frame({}, out_rgba)
+    with Image.open(out_rgba) as im:
+        assert im.mode == "RGBA" and im.getpixel((1, 0)) == (0, 255, 0, 128)
+
+    # R_FLOAT32 depth normalization
+    depth_bytes = struct.pack("<2f", 1.0, 5.0)
+    esc = "".join(f"\\x{b:02x}" for b in depth_bytes).encode("ascii")
+    depth_payload = b'width: 2\nheight: 1\npixel_format_type: R_FLOAT32\ndata: "' + esc + b'"\n'
+    out_depth = tmp_path / "depth.png"
+    with patch("gzcam.session.subprocess.run", return_value=_Proc(depth_payload)):
+        capture_headless_frame({}, out_depth)
+    with Image.open(out_depth) as im:
+        assert im.mode == "L" and im.getpixel((0, 0)) == 0 and im.getpixel((1, 0)) == 255
+
+
+def test_move_camera_failure_preserves_state_and_close_session_headless(tmp_path: Path, monkeypatch):
+    import pytest
+
+    from gzcam.session import close_session, move_camera, open_session
+
+    monkeypatch.setenv("GZCAM_CACHE_DIR", str(tmp_path / "cache"))
+    st = {"partition": "p1", "last_cam": [1, 2, 3], "last_tgt": [0, 0, 0]}
+
+    class _FalseProc:
+        returncode = 0
+        stdout = "data: false\n"
+        stderr = ""
+
+    with (
+        patch("gzcam.session.subprocess.run", return_value=_FalseProc()),
+        pytest.raises(RuntimeError),
+    ):
+        move_camera(st, (9, 9, 9), (0, 0, 0), settle_time=0.0)
+    assert st["last_cam"] == [1, 2, 3]
+
+    # open_session restores workspace when Gazebo exits early
+    class _DeadProc:
+        pid = 999999
+        returncode = 2
+
+        def poll(self):
+            return 2
+
+    from gzcam.config import GzcamConfig
+
+    with (
+        patch("gzcam.session.close_session"),
+        patch("gzcam.session.switch_workspace", return_value="1"),
+        patch("gzcam.session.restore_workspace") as mock_restore,
+        patch("gzcam.session.subprocess.Popen", return_value=_DeadProc()),
+        pytest.raises(RuntimeError),
+    ):
+        open_session(str(REPO_ROOT / "examples" / "demo_world.sdf"), GzcamConfig(), ws=2)
+    mock_restore.assert_called_once_with("1")
+
+    # close_session runs scoped pkill for headless launcher sessions
+    save_state(
+        {
+            "pid": None,
+            "headless": True,
+            "launcher": ["docker", "exec", "c"],
+            "launch_sdf": "/tmp/headless_demo.sdf",
+            "partition": "p1",
+        }
+    )
+    with patch("gzcam.session.subprocess.run") as mock_run:
+        assert close_session(quiet=True) is True
+    assert "gz sim.*" in mock_run.call_args.args[0][-1]
+
+
+def test_urdf_xacro_preamble_and_ffmpeg_error(tmp_path: Path):
+    import subprocess
+
+    import pytest
+
+    xacro = tmp_path / "bot.urdf.xacro"
+    xacro.write_text("<robot name='bot'/>", encoding="utf-8")
+
+    class _Proc:
+        def __init__(self, out: str):
+            self.returncode = 0
+            self.stdout = out
+            self.stderr = ""
+
+    with (
+        patch("gzcam.urdf.shutil.which", return_value="/usr/bin/xacro"),
+        patch(
+            "gzcam.urdf.subprocess.run",
+            side_effect=[
+                _Proc("<robot name='bot'/>"),
+                _Proc("Warning: banner\n<sdf version='1.9'><model name='a/b'><link name='l'/></model></sdf>"),
+            ],
+        ) as mock_run,
+    ):
+        world_sdf, mname = build_preview_world(xacro, tmp_path / "out")
+    assert (tmp_path / "out" / "bot.urdf").is_file()
+    assert mname == "a/b" and "/" not in world_sdf.name.replace("out/", "")
+    assert mock_run.call_args.kwargs["timeout"] == 30.0
+
+    # ffmpeg quotes single quote & raises stderr on failure
+    f0 = tmp_path / "it's.png"
+    Image.new("RGB", (16, 16), color=(1, 2, 3)).save(f0)
+    with (
+        patch("gzcam.visual.shutil.which", return_value="/usr/bin/ffmpeg"),
+        patch(
+            "gzcam.visual.subprocess.run",
+            side_effect=subprocess.CalledProcessError(1, "ffmpeg", stderr="bad codec"),
+        ),
+        pytest.raises(RuntimeError, match="bad codec"),
+    ):
+        stitch_turntable([f0], tmp_path / "out.mp4")
+
+
+def test_mcp_ping_watch_systemexit_image_and_parse_error(tmp_path: Path, monkeypatch, capsys):
+    import io
+
+    from gzcam.mcp_server import main as mcp_main
+    from gzcam.watch import WatchEvent, WatchReport
+
+    assert handle_request({"jsonrpc": "2.0", "id": 9, "method": "ping"}) == {
+        "jsonrpc": "2.0",
+        "id": 9,
+        "result": {},
+    }
+
+    # Invalid JSON -> -32700
+    monkeypatch.setattr("sys.stdin", io.StringIO("{bad json\n"))
+    assert mcp_main([]) == 0
+    err = json.loads(capsys.readouterr().out)
+    assert err["error"]["code"] == -32700
+
+    # SystemExit in CLI converted to isError=True
+    with patch("gzcam.mcp_server.gzcam_cli_main", side_effect=SystemExit("missing")):
+        res = handle_request(
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "gzcam_shot", "arguments": {}}}
+        )
+    assert res["result"]["isError"] is True
+    assert "missing" in res["result"]["content"][0]["text"]
+
+    # gzcam_watch returns isError=False even with anomaly events
+    fake_report = WatchReport(
+        entity="r",
+        duration_s=1.0,
+        samples=1,
+        events=[WatchEvent(0.0, "FLIPPED", "tilted", [0, 0, 0, 1.5, 0, 0])],
+    )
+    with patch("gzcam.mcp_server.watch_entity", return_value=fake_report):
+        wres = handle_request(
+            {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "gzcam_watch", "arguments": {"name": "r"}}}
+        )
+    assert wres["result"]["isError"] is False
+    assert json.loads(wres["result"]["content"][0]["text"])["clean"] is False
+
+    # return_image appends base64 PNG block
+    png = tmp_path / "shot.png"
+    Image.new("RGB", (8, 8), color=(10, 20, 30)).save(png)
+    with patch("gzcam.mcp_server._run_cli_captured", return_value=(0, str(png))):
+        ires = handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {"name": "gzcam_shot", "arguments": {"return_image": True}},
+            }
+        )
+    assert ires["result"]["content"][1]["type"] == "image"
+    assert ires["result"]["content"][1]["mimeType"] == "image/png"
+
+    listed = handle_request({"jsonrpc": "2.0", "id": 7, "method": "tools/list"})
+    names = {t["name"] for t in listed["result"]["tools"]}
+    assert {
+        "gzcam_shot",
+        "gzcam_top",
+        "gzcam_diff",
+        "gzcam_reload",
+        "gzcam_status",
+        "gzcam_pause",
+        "gzcam_play",
+        "gzcam_step",
+    } <= names

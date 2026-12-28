@@ -7,8 +7,10 @@ Run via: `gzcam-mcp`
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import sys
+from pathlib import Path
 from typing import Any
 
 from gzcam import __version__
@@ -16,6 +18,8 @@ from gzcam.check import audit_sdf
 from gzcam.cli import main as gzcam_cli_main
 from gzcam.config import load_config, resolve_target
 from gzcam.geometry import parse_sdf_entities
+from gzcam.session import load_state
+from gzcam.watch import WatchConfig, watch_entity
 
 PROTOCOL_VERSION = "2024-11-05"
 
@@ -57,6 +61,90 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "gzcam_status",
+        "description": "Show the active persistent Gazebo session status as JSON.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "gzcam_reload",
+        "description": "Restart the current Gazebo world and restore the last camera pose.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "out": {"type": "string"},
+                "launcher": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "gzcam_pause",
+        "description": "Pause simulation physics.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"launcher": {"type": "string"}},
+        },
+    },
+    {
+        "name": "gzcam_play",
+        "description": "Resume simulation physics.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"launcher": {"type": "string"}},
+        },
+    },
+    {
+        "name": "gzcam_step",
+        "description": "Advance paused simulation by N physics steps.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "count": {"type": "integer", "default": 1},
+                "launcher": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "gzcam_shot",
+        "description": "Capture the current Gazebo view without moving the camera.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "out": {"type": "string"},
+                "return_image": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "gzcam_top",
+        "description": "Move the camera to a top-down view centered at (x, y) from height h and capture a PNG.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "x": {"type": "number"},
+                "y": {"type": "number"},
+                "h": {"type": "number", "default": 14.0},
+                "z": {"type": "number", "default": 0.0},
+                "out": {"type": "string"},
+                "return_image": {"type": "boolean", "default": False},
+            },
+            "required": ["x", "y"],
+        },
+    },
+    {
+        "name": "gzcam_diff",
+        "description": "Create a 3-panel BEFORE | AFTER | DIFF HEATMAP comparison PNG.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "before": {"type": "string"},
+                "after": {"type": "string"},
+                "out": {"type": "string"},
+                "amplify": {"type": "number", "default": 4.0},
+            },
+            "required": ["before", "after", "out"],
+        },
+    },
+    {
         "name": "gzcam_orbit",
         "description": "Capture a 4-angle (0/90/180/270 deg) 2x2 labeled contact sheet around an entity.",
         "inputSchema": {
@@ -67,6 +155,7 @@ TOOLS: list[dict[str, Any]] = [
                 "elev": {"type": "number", "default": 22.0},
                 "zoff": {"type": "number", "default": 0.55},
                 "out": {"type": "string"},
+                "return_image": {"type": "boolean", "default": False},
             },
             "required": ["name"],
         },
@@ -84,6 +173,7 @@ TOOLS: list[dict[str, Any]] = [
                 "ty": {"type": "number"},
                 "tz": {"type": "number"},
                 "out": {"type": "string"},
+                "return_image": {"type": "boolean", "default": False},
             },
             "required": ["x", "y", "z", "tx", "ty", "tz"],
         },
@@ -99,6 +189,7 @@ TOOLS: list[dict[str, Any]] = [
                 "yaw": {"type": "number", "default": 35.0},
                 "elev": {"type": "number", "default": 22.0},
                 "out": {"type": "string"},
+                "return_image": {"type": "boolean", "default": False},
             },
             "required": ["name"],
         },
@@ -193,6 +284,8 @@ TOOLS: list[dict[str, Any]] = [
     },
 ]
 
+_IMAGE_TOOLS = {"gzcam_look", "gzcam_orbit", "gzcam_follow", "gzcam_shot", "gzcam_top"}
+
 
 def _run_cli_captured(argv: list[str]) -> tuple[int, str]:
     import io
@@ -200,8 +293,30 @@ def _run_cli_captured(argv: list[str]) -> tuple[int, str]:
 
     buf = io.StringIO()
     with redirect_stdout(buf), redirect_stderr(buf):
-        rc = gzcam_cli_main(argv)
+        try:
+            rc = gzcam_cli_main(argv)
+        except SystemExit as exc:
+            code = exc.code
+            if isinstance(code, int):
+                rc = code
+            else:
+                if code:
+                    buf.write(str(code))
+                rc = 1 if code else 0
     return rc, buf.getvalue().strip()
+
+
+def _maybe_image_blocks(out_text: str, want_image: bool) -> list[dict[str, Any]]:
+    if not want_image or not out_text:
+        return []
+    cand = Path(out_text.splitlines()[-1].split("  #")[0].strip())
+    if not cand.is_file():
+        return []
+    try:
+        b64 = base64.b64encode(cand.read_bytes()).decode("ascii")
+    except OSError:
+        return []
+    return [{"type": "image", "data": b64, "mimeType": "image/png"}]
 
 
 def dispatch_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -228,6 +343,25 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             "isError": False,
         }
 
+    if name == "gzcam_watch":
+        cfg = load_config()
+        st = load_state()
+        wcfg = WatchConfig(
+            interval=float(args.get("interval", 1.0)),
+            duration=float(args.get("duration", 15.0)),
+            max_tilt_deg=float(args.get("max_tilt", 60.0)),
+            min_z=float(args.get("min_z", -0.5)),
+            stall_seconds=float(args.get("stall_sec", 0.0)),
+            auto_pause=bool(args.get("auto_pause", True)),
+            auto_reset=bool(args.get("auto_reset", False)),
+            stop_on_issue=bool(args.get("stop_on_issue", True)),
+        )
+        report = watch_entity(st, str(args["name"]), cfg, wcfg)
+        return {
+            "content": [{"type": "text", "text": json.dumps(report.to_dict(), indent=2)}],
+            "isError": False,
+        }
+
     argv: list[str]
     if name == "gzcam_open":
         argv = ["open", str(args["target"])]
@@ -235,6 +369,52 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             argv.extend(["--launcher", str(args["launcher"])])
         if args.get("headless"):
             argv.append("--headless")
+    elif name == "gzcam_status":
+        argv = ["status"]
+    elif name == "gzcam_reload":
+        argv = ["reload"]
+        if args.get("out"):
+            argv.extend(["--out", str(args["out"])])
+        if args.get("launcher"):
+            argv.extend(["--launcher", str(args["launcher"])])
+    elif name == "gzcam_pause":
+        argv = ["pause"]
+        if args.get("launcher"):
+            argv.extend(["--launcher", str(args["launcher"])])
+    elif name == "gzcam_play":
+        argv = ["play"]
+        if args.get("launcher"):
+            argv.extend(["--launcher", str(args["launcher"])])
+    elif name == "gzcam_step":
+        argv = ["step", str(args.get("count", 1))]
+        if args.get("launcher"):
+            argv.extend(["--launcher", str(args["launcher"])])
+    elif name == "gzcam_shot":
+        argv = ["shot"]
+        if args.get("out"):
+            argv.extend(["--out", str(args["out"])])
+    elif name == "gzcam_top":
+        argv = [
+            "top",
+            str(args["x"]),
+            str(args["y"]),
+            "--h",
+            str(args.get("h", 14.0)),
+            "--z",
+            str(args.get("z", 0.0)),
+        ]
+        if args.get("out"):
+            argv.extend(["--out", str(args["out"])])
+    elif name == "gzcam_diff":
+        argv = [
+            "diff",
+            str(args["before"]),
+            str(args["after"]),
+            "--out",
+            str(args["out"]),
+            "--amplify",
+            str(args.get("amplify", 4.0)),
+        ]
     elif name == "gzcam_orbit":
         argv = [
             "orbit",
@@ -274,28 +454,6 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         ]
         if args.get("out"):
             argv.extend(["--out", str(args["out"])])
-    elif name == "gzcam_watch":
-        argv = [
-            "watch",
-            str(args["name"]),
-            "--duration",
-            str(args.get("duration", 15.0)),
-            "--interval",
-            str(args.get("interval", 1.0)),
-            "--max-tilt",
-            str(args.get("max_tilt", 60.0)),
-            "--min-z",
-            str(args.get("min_z", -0.5)),
-            "--stall-sec",
-            str(args.get("stall_sec", 0.0)),
-            "--json",
-        ]
-        if args.get("auto_pause", True):
-            argv.append("--auto-pause")
-        if args.get("auto_reset", False):
-            argv.append("--auto-reset")
-        if args.get("stop_on_issue", True):
-            argv.append("--stop-on-issue")
     elif name == "gzcam_point":
         argv = [
             "point",
@@ -356,10 +514,12 @@ def dispatch_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         }
 
     rc, out = _run_cli_captured(argv)
-    return {
-        "content": [{"type": "text", "text": out or ("OK" if rc == 0 else f"Exit {rc}")}],
-        "isError": rc != 0,
-    }
+    content: list[dict[str, Any]] = [
+        {"type": "text", "text": out or ("OK" if rc == 0 else f"Exit {rc}")}
+    ]
+    if rc == 0 and name in _IMAGE_TOOLS:
+        content.extend(_maybe_image_blocks(out, bool(args.get("return_image", False))))
+    return {"content": content, "isError": rc != 0}
 
 
 def handle_request(msg: dict[str, Any]) -> dict[str, Any] | None:
@@ -370,6 +530,8 @@ def handle_request(msg: dict[str, Any]) -> dict[str, Any] | None:
 
     if method == "notifications/initialized":
         return None
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
     if method == "initialize":
         return {
             "jsonrpc": "2.0",
@@ -410,6 +572,17 @@ def main(argv: list[str] | None = None) -> int:
         try:
             msg = json.loads(line)
         except ValueError:
+            sys.stdout.write(
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {"code": -32700, "message": "Parse error"},
+                    }
+                )
+                + "\n"
+            )
+            sys.stdout.flush()
             continue
         resp = handle_request(msg)
         if resp is not None:

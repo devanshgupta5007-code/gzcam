@@ -117,3 +117,70 @@ def test_capture_gz_service_moves_staged_png(tmp_path: Path):
     assert out.is_file()
     with Image.open(out) as im:
         assert im.size == (64, 48)
+
+
+def test_capture_gz_service_preserves_existing_file_and_rejects_dir(tmp_path: Path):
+    d = tmp_path / "adir"
+    d.mkdir()
+    with pytest.raises(IsADirectoryError):
+        capture_gz_service(d)
+    assert d.is_dir()
+
+    out = tmp_path / "existing.png"
+    out.write_bytes(b"keep-me")
+
+    class _FailProc:
+        returncode = 1
+        stdout = "data: false\n"
+
+    with patch("gzcam.backends.subprocess.run", return_value=_FailProc()):
+        assert capture_gz_service(out) is False
+    assert out.read_bytes() == b"keep-me"
+
+
+def test_find_gz_window_prefers_class_and_grim_crops_by_default(monkeypatch):
+    import inspect
+    import json
+
+    from gzcam.backends import capture_grim, find_gz_window
+
+    assert inspect.signature(capture_grim).parameters["crop_sidebar"].default is True
+
+    monkeypatch.setenv("HYPRLAND_INSTANCE_SIGNATURE", "sig")
+    clients = [
+        {"address": "0xtitle", "class": "firefox", "title": "Gazebo Docs", "workspace": {"id": 1}},
+        {"address": "0xreal", "class": "gz-sim-gui", "title": "World", "workspace": {"id": 1}},
+    ]
+    with (
+        patch("gzcam.backends._has_cmd", side_effect=lambda c: c == "hyprctl"),
+        patch("gzcam.backends.subprocess.check_output", return_value=json.dumps(clients)),
+    ):
+        assert find_gz_window(ws=1) == "0xreal"
+
+    monkeypatch.delenv("HYPRLAND_INSTANCE_SIGNATURE", raising=False)
+    monkeypatch.setenv("DISPLAY", ":0")
+    calls = []
+
+    def fake_xdo(cmd, **kw):
+        calls.append(cmd)
+        return "12345\n"
+
+    with (
+        patch("gzcam.backends._has_cmd", side_effect=lambda c: c == "xdotool"),
+        patch("gzcam.backends.subprocess.check_output", side_effect=fake_xdo),
+    ):
+        assert find_gz_window() == "12345"
+    assert "--class" in calls[0]
+
+
+def test_get_state_file_with_session(tmp_path: Path, monkeypatch):
+    from gzcam.config import get_state_file
+
+    monkeypatch.setenv("GZCAM_CACHE_DIR", str(tmp_path))
+    monkeypatch.delenv("GZCAM_SESSION", raising=False)
+    assert get_state_file() == tmp_path / "state.json"
+
+    monkeypatch.setenv("GZCAM_SESSION", "../sim A/1")
+    sf = get_state_file()
+    assert sf.parent == tmp_path / "sessions"
+    assert ".." not in sf.name and "/" not in sf.name

@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from gzcam.config import GzcamConfig, get_shot_dir
+from gzcam.config import GzcamConfig, get_shot_dir, sanitize_name
 from gzcam.geometry import Pose6
 from gzcam.session import (
     capture,
@@ -44,7 +44,7 @@ class WatchEvent:
     elapsed_s: float
     kind: str
     message: str
-    pose: list[float]
+    pose: list[float | None]
     screenshot: str | None = None
     action_taken: str | None = None
 
@@ -80,6 +80,7 @@ def detect_anomalies(
     max_tilt_deg: float = 60.0,
     min_z: float = -0.5,
     max_jump: float = 5.0,
+    dt: float | None = None,
 ) -> list[tuple[str, str]]:
     """Inspect a 6-DOF pose sample and return a list of (kind, message) anomalies."""
     anomalies: list[tuple[str, str]] = []
@@ -90,14 +91,15 @@ def detect_anomalies(
     x, y, z, roll, pitch, _ = pose
 
     if prev_pose is not None and all(math.isfinite(v) for v in prev_pose[:3]):
+        jump_limit = max_jump * dt if (dt is not None and dt > 1.0) else max_jump
         jump = math.sqrt(
             (x - prev_pose[0]) ** 2 + (y - prev_pose[1]) ** 2 + (z - prev_pose[2]) ** 2
         )
-        if jump > max_jump:
+        if jump > jump_limit:
             anomalies.append(
                 (
                     "EXPLOSION",
-                    f"Sudden position jump of {jump:.2f}m (limit {max_jump:.2f}m) to ({x:.2f},{y:.2f},{z:.2f})",
+                    f"Sudden position jump of {jump:.2f}m (limit {jump_limit:.2f}m) to ({x:.2f},{y:.2f},{z:.2f})",
                 )
             )
 
@@ -173,13 +175,16 @@ def watch_entity(
     crop_sidebar: bool = True,
 ) -> WatchReport:
     """Poll `entity_name` live in Gazebo, log anomalies, capture incident shots, and optionally recover."""
-    dest_dir = Path(out_dir) if out_dir else (get_shot_dir() / f"watch_{entity_name}_{int(time.time())}")
+    safe_entity = sanitize_name(entity_name, "entity")
+    dest_dir = Path(out_dir) if out_dir else (get_shot_dir() / f"watch_{safe_entity}_{int(time.time())}")
     dest_dir.mkdir(parents=True, exist_ok=True)
     report_file = dest_dir / "watch_report.json"
 
     events: list[WatchEvent] = []
     prev_pose: Pose6 | None = None
+    prev_time: float | None = None
     last_safe_pose: Pose6 | None = None
+    paused_pose: Pose6 | None = None
     stall_anchor: tuple[float, float, float] | None = None
     stall_since: float | None = None
     stall_reported = False
@@ -198,6 +203,8 @@ def watch_entity(
             samples += 1
 
             if pose is None:
+                prev_pose = None
+                prev_time = None
                 events.append(
                     WatchEvent(
                         elapsed_s=round(elapsed, 2),
@@ -211,12 +218,23 @@ def watch_entity(
                 time.sleep(watch_cfg.interval)
                 continue
 
+            if paused_pose is not None:
+                if all(math.isfinite(a) and math.isfinite(b) and abs(a - b) < 1e-4 for a, b in zip(pose, paused_pose)):
+                    time.sleep(watch_cfg.interval)
+                    continue
+                if all(not math.isfinite(a) and not math.isfinite(b) for a, b in zip(pose, paused_pose)):
+                    time.sleep(watch_cfg.interval)
+                    continue
+                paused_pose = None
+
+            dt = (now - prev_time) if prev_time is not None else None
             anomalies = detect_anomalies(
                 pose,
                 prev_pose,
                 max_tilt_deg=watch_cfg.max_tilt_deg,
                 min_z=watch_cfg.min_z,
                 max_jump=watch_cfg.max_jump,
+                dt=dt,
             )
 
             # Optional stall detection
@@ -246,12 +264,15 @@ def watch_entity(
             if not anomalies:
                 last_safe_pose = pose
                 prev_pose = pose
+                prev_time = now
             else:
                 actions: list[str] = []
+                paused_now = False
                 if watch_cfg.auto_pause and control_world(
                     state, pause=True, launcher_override=launcher_override
                 ):
                     actions.append("paused")
+                    paused_now = True
 
                 shot_path: str | None = None
                 if watch_cfg.capture_shots:
@@ -268,6 +289,7 @@ def watch_entity(
                         crop_sidebar=crop_sidebar,
                     )
 
+                reset_done = False
                 if watch_cfg.auto_reset and last_safe_pose is not None:
                     safe_upright: Pose6 = (
                         last_safe_pose[0],
@@ -281,12 +303,27 @@ def watch_entity(
                         state, entity_name, safe_upright, launcher_override=launcher_override
                     ):
                         actions.append("reset_upright")
+                        reset_done = True
                         prev_pose = safe_upright
-                        if watch_cfg.auto_pause:
-                            control_world(state, pause=False, launcher_override=launcher_override)
+                        prev_time = time.monotonic()
+                        stall_anchor = None
+                        stall_since = None
+                        stall_reported = False
+                        if watch_cfg.auto_pause and control_world(
+                            state, pause=False, launcher_override=launcher_override
+                        ):
                             actions.append("resumed")
-                else:
-                    prev_pose = pose
+                            paused_now = False
+
+                if not reset_done:
+                    if shot_path is not None:
+                        prev_pose = None
+                        prev_time = None
+                    else:
+                        prev_pose = pose
+                        prev_time = now
+                    if paused_now and not watch_cfg.auto_reset:
+                        paused_pose = pose
 
                 action_str = "+".join(actions) if actions else None
                 for kind, msg in anomalies:
@@ -295,7 +332,7 @@ def watch_entity(
                             elapsed_s=round(elapsed, 2),
                             kind=kind,
                             message=msg,
-                            pose=[round(v, 4) if math.isfinite(v) else 0.0 for v in pose],
+                            pose=[round(v, 4) if math.isfinite(v) else None for v in pose],
                             screenshot=shot_path,
                             action_taken=action_str,
                         )

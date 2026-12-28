@@ -114,3 +114,44 @@ def test_cli_point_goal_pose_marker_and_mcp(tmp_path: Path, monkeypatch, capsys)
             }
         )
         assert called is not None and called["result"]["isError"] is False
+
+
+def test_marker_escaping_types_delete_and_errors():
+    import subprocess
+
+    from gzcam.publish import publish_goal, publish_marker, ros2_topic_pub, send_gz_marker
+
+    req = build_gz_marker_req(0, 0, 0, ns='a\\"b\nc', label='L\r"1\\')
+    assert 'ns: "a\\\\\\"b\\nc"' in req
+    assert 'text: "L\\r\\"1\\\\"' in req
+
+    arrow = build_gz_marker_req(1, 2, 0, marker_type="arrow", yaw_deg=90.0)
+    assert "type: ARROW" in arrow and "orientation:" in arrow
+
+    strip = build_gz_marker_req(0, 0, 0, marker_type="line_strip", points=[(0, 0, 0), (1, 2, 3)])
+    assert "type: LINE_STRIP" in strip and "x: 1.0000" in strip
+
+    del_req = build_gz_marker_req(0, 0, 0, delete_id=7)
+    assert "DELETE_MARKER" in del_req and "id: 7" in del_req
+
+    # label_ok combines into ok
+    with patch("gzcam.publish.send_gz_marker", side_effect=[True, False]):
+        res = publish_marker({}, 0, 0, 0, label="X")
+    assert res["ok"] is False
+
+    # publish_goal sends ARROW marker
+    reqs = []
+    with (
+        patch("gzcam.publish.ros2_topic_pub", return_value=[]),
+        patch("gzcam.publish.send_gz_marker", side_effect=lambda st, r, **kw: (reqs.append(r) or True)),
+    ):
+        publish_goal({}, 1, 2, yaw_deg=45, show_marker=True)
+    assert "type: ARROW" in reqs[0]
+
+    with patch("gzcam.publish.subprocess.run", side_effect=subprocess.TimeoutExpired("gz", 8)):
+        assert send_gz_marker({}, arrow) is False
+    with (
+        patch("gzcam.publish.subprocess.run", side_effect=OSError("no ros2")),
+        pytest.raises(RuntimeError),
+    ):
+        ros2_topic_pub("/t", "std_msgs/msg/Empty", {})

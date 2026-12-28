@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from unittest.mock import patch
 
@@ -77,3 +78,53 @@ def test_cli_status_and_close(tmp_path: Path, monkeypatch, capsys):
     rc2 = cli_main(["close"])
     assert rc2 == 0
     assert "CLOSED" in capsys.readouterr().out
+
+
+def test_cli_reload_empty_launcher_and_preview_closes_on_error(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("GZCAM_CACHE_DIR", str(tmp_path / "cache"))
+    save_state({"target": "w.sdf", "sdf": str(tmp_path / "w.sdf"), "launcher": ["docker", "exec"]})
+    with patch("gzcam.cli.open_session", return_value={"partition": "p"}) as mock_open:
+        assert cli_main(["reload", "--launcher", ""]) == 0
+    assert mock_open.call_args.kwargs["launcher_override"] == []
+
+    world = tmp_path / "m.sdf"
+    world.write_text('<sdf version="1.9"><world name="w"><model name="m"/></world></sdf>', encoding="utf-8")
+    with (
+        patch("gzcam.cli.open_session", return_value={"partition": "p"}),
+        patch("gzcam.cli.cmd_orbit", side_effect=RuntimeError("boom")),
+        patch("gzcam.cli.close_session") as mock_close,
+    ):
+        assert cli_main(["preview", str(world)]) == 1
+    mock_close.assert_called_once_with(quiet=True)
+
+
+def test_cli_marker_rc_session_topic_shot_and_temp_cleanup(tmp_path: Path, monkeypatch, capsys):
+    monkeypatch.setenv("GZCAM_CACHE_DIR", str(tmp_path / "cache"))
+    with patch("gzcam.cli.publish_marker", return_value={"ok": False}):
+        assert cli_main(["--session", "s1", "marker", "--delete", "5"]) == 1
+    assert os.environ.get("GZCAM_SESSION") == "s1"
+    monkeypatch.delenv("GZCAM_SESSION", raising=False)
+
+    out_png = tmp_path / "topic.png"
+    with patch("gzcam.cli.capture_headless_frame", return_value=str(out_png)) as mock_cap:
+        assert cli_main(["topic-shot", "/cam/image", "--out", str(out_png)]) == 0
+    assert mock_cap.call_args.kwargs["topic"] == "/cam/image"
+
+    sdf = tmp_path / "w.sdf"
+    sdf.write_text('<sdf version="1.9"><world name="w"><model name="b"><pose>0 0 0 0 0 0</pose></model></world></sdf>', encoding="utf-8")
+    save_state({"sdf": str(sdf), "partition": "p"})
+    captured_paths: list[Path] = []
+
+    def write_frame(state, out_path=None, **kw):
+        p = Path(out_path)
+        captured_paths.append(p)
+        Image.new("RGB", (32, 24), color=(10, 20, 30)).save(p)
+        return str(p)
+
+    with (
+        patch("gzcam.cli.move_camera"),
+        patch("gzcam.cli.capture", side_effect=write_frame),
+    ):
+        assert cli_main(["orbit", "b", "--out", str(tmp_path / "sheet.png")]) == 0
+    assert len(captured_paths) == 4
+    assert all(not p.exists() for p in captured_paths)

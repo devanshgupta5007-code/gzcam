@@ -132,3 +132,79 @@ def test_cli_watch_and_mcp_tool(tmp_path: Path, monkeypatch, capsys):
     assert listed is not None
     names = {t["name"] for t in listed["result"]["tools"]}
     assert "gzcam_watch" in names
+
+
+def test_detect_anomalies_scales_jump_by_dt():
+    assert (
+        detect_anomalies(
+            (12.0, 0.0, 0.3, 0.0, 0.0, 0.0),
+            (0.0, 0.0, 0.3, 0.0, 0.0, 0.0),
+            max_jump=5.0,
+            dt=3.0,
+        )
+        == []
+    )
+    assert [
+        k
+        for k, _ in detect_anomalies(
+            (16.0, 0.0, 0.3, 0.0, 0.0, 0.0),
+            (0.0, 0.0, 0.3, 0.0, 0.0, 0.0),
+            max_jump=5.0,
+            dt=3.0,
+        )
+    ] == ["EXPLOSION"]
+
+
+def test_watch_entity_paused_dedupe_nan_pose_and_resume_check(tmp_path: Path):
+    flipped = (1.0, 0.0, 0.2, math.radians(95.0), 0.0, 0.0)
+    poses = iter([flipped, flipped, (float("nan"), 0.0, 0.2, 0.0, 0.0, 0.0)])
+    ticks = iter([0.0, 0.1, 1.0, 2.0, 99.0, 99.0])
+
+    with (
+        patch("gzcam.watch.get_live_entity_pose6", side_effect=lambda *a, **kw: next(poses)),
+        patch("gzcam.watch.control_world", return_value=True),
+        patch("gzcam.watch.time.monotonic", side_effect=lambda: next(ticks)),
+        patch("gzcam.watch.time.sleep"),
+        patch("gzcam.watch.get_shot_dir", return_value=tmp_path),
+    ):
+        report = watch_entity(
+            {"partition": "p", "world_name": "demo"},
+            "../bad/bot",
+            GzcamConfig(settle_time=0.0),
+            WatchConfig(
+                interval=0.1,
+                duration=10.0,
+                stall_seconds=0.5,
+                auto_pause=True,
+                auto_reset=False,
+                stop_on_issue=False,
+                capture_shots=False,
+            ),
+        )
+    assert [e.kind for e in report.events] == ["FLIPPED", "EXPLOSION"]
+    assert report.events[1].pose[0] is None
+    assert ".." not in Path(report.report_path).parent.name
+
+    # Failed resume must not append 'resumed'
+    poses2 = iter([(0.0, 0.0, 0.3, 0.0, 0.0, 0.0), flipped])
+    with (
+        patch("gzcam.watch.get_live_entity_pose6", side_effect=lambda *a, **kw: next(poses2)),
+        patch("gzcam.watch.control_world", side_effect=[True, False]),
+        patch("gzcam.watch.set_entity_pose", return_value=True),
+        patch("gzcam.watch.time.sleep"),
+    ):
+        rep2 = watch_entity(
+            {"partition": "p", "world_name": "demo"},
+            "rover",
+            GzcamConfig(settle_time=0.0),
+            WatchConfig(
+                interval=0.01,
+                duration=5.0,
+                auto_pause=True,
+                auto_reset=True,
+                stop_on_issue=True,
+                capture_shots=False,
+            ),
+            out_dir=tmp_path / "resume_fail",
+        )
+    assert rep2.events[0].action_taken == "paused+reset_upright"

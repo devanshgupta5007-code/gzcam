@@ -11,12 +11,14 @@ import pytest
 from PIL import Image
 
 from gzcam.geometry import (
+    _rpy_matrix,
     aabb_from_box,
     aabb_from_cylinder,
     aabb_from_sphere,
     compose_pose,
     load_heightmap,
     look_at_quat,
+    mesh_local_aabb,
     overlap_3d,
     parse_geometry_aabb,
     parse_pose,
@@ -145,3 +147,85 @@ def test_load_heightmap_interpolation(tmp_path: Path):
     assert hm.z_at(-5.0, 0.0) == pytest.approx(1.0, abs=0.05)
     assert hm.z_at(0.0, 0.0) == pytest.approx(3.0, abs=0.05)
     assert hm.z_at(5.0, 0.0) == pytest.approx(5.0, abs=0.05)
+
+
+def test_look_at_quat_coincident_returns_identity():
+    assert look_at_quat((1.0, 2.0, 3.0), (1.0, 2.0, 3.0)) == (0.0, 0.0, 0.0, 1.0)
+
+
+def test_compose_pose_3d_rotation_and_gimbal_lock():
+    p = (0.0, 0.0, 0.0, 0.3, 0.4, 0.5)
+    c = (0.0, 0.0, 0.0, -0.2, 0.7, -0.6)
+    res = compose_pose(p, c)
+    expected_m = np.asarray(_rpy_matrix(*p[3:])) @ np.asarray(_rpy_matrix(*c[3:]))
+    got_m = np.asarray(_rpy_matrix(*res[3:]))
+    assert np.allclose(got_m, expected_m, atol=1e-6)
+
+    # Gimbal lock at pitch = +pi/2
+    gl = compose_pose((0.0, 0.0, 0.0, 0.0, math.pi / 2.0, 0.4), (0.0, 0.0, 0.0, 0.2, 0.0, 0.0))
+    gl_expected = np.asarray(_rpy_matrix(0.0, math.pi / 2.0, 0.4)) @ np.asarray(_rpy_matrix(0.2, 0.0, 0.0))
+    assert np.allclose(np.asarray(_rpy_matrix(*gl[3:])), gl_expected, atol=1e-6)
+
+
+def test_heightmap_guards_modes_and_parent_pose(tmp_path: Path):
+    # 1x1 float heightmap with rotated parent pose
+    p_f = tmp_path / "hm_f.tif"
+    Image.fromarray(np.array([[0.5]], dtype=np.float32), mode="F").save(p_f)
+    el = ET.fromstring(f"<heightmap><uri>{p_f.name}</uri><size>4 4 10</size><pos>1 0 2</pos></heightmap>")
+    hm = load_heightmap(el, (0.0, 0.0, 1.0, 0.0, 0.0, math.pi / 2.0), base_dir=tmp_path)
+    assert hm is not None
+    assert hm.pos == pytest.approx((0.0, 1.0, 3.0), abs=1e-6)
+    assert hm.z_at(0.0, 1.0) == pytest.approx(8.0, abs=1e-5)
+
+    # Zero size returns None on load and pz on z_at
+    zero_el = ET.fromstring(f"<heightmap><uri>{p_f.name}</uri><size>0 4 1</size></heightmap>")
+    assert load_heightmap(zero_el, (0, 0, 0, 0, 0, 0), base_dir=tmp_path) is None
+    hm.size = (0.0, 4.0, 10.0)
+    assert hm.z_at(0.0, 0.0) == pytest.approx(3.0)
+
+    # P, RGBA, LA modes load cleanly
+    for mode, name in (("P", "p.png"), ("RGBA", "rgba.png"), ("LA", "la.png")):
+        img_p = tmp_path / name
+        Image.new("RGB", (2, 2), color=(255, 255, 255)).convert(mode).save(img_p)
+        mel = ET.fromstring(f"<heightmap><uri>{name}</uri><size>2 2 1</size></heightmap>")
+        mhm = load_heightmap(mel, (0, 0, 0, 0, 0, 0), base_dir=tmp_path)
+        assert mhm is not None and mhm.z_at(0.0, 0.0) == pytest.approx(1.0, abs=0.05)
+
+
+def test_mesh_local_aabb_formats(tmp_path: Path):
+    import struct
+
+    # Binary STL (1 triangle)
+    bstl = tmp_path / "tri_bin.stl"
+    header = b"solid binary_tricky".ljust(80, b"\x00")
+    tri = struct.pack("<12fH", 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 2, 3, 0)
+    bstl.write_bytes(header + struct.pack("<I", 1) + tri)
+    assert mesh_local_aabb(bstl, (2.0, 1.0, 1.0)) == pytest.approx((0.0, 2.0, 0.0, 2.0, 0.0, 3.0))
+
+    # ASCII STL
+    astl = tmp_path / "tri_ascii.stl"
+    astl.write_text(
+        "solid s\nfacet normal 0 0 1\nouter loop\n"
+        "vertex -1 0 0\nvertex 2 3 0\nvertex 0 0 4\nendloop\nendfacet\nendsolid s\n",
+        encoding="utf-8",
+    )
+    assert mesh_local_aabb(astl) == pytest.approx((-1.0, 2.0, 0.0, 3.0, 0.0, 4.0))
+
+    # OBJ
+    obj = tmp_path / "box.obj"
+    obj.write_text("v -1 -2 -3\nv 4 5 6\n", encoding="utf-8")
+    assert mesh_local_aabb(obj) == pytest.approx((-1.0, 4.0, -2.0, 5.0, -3.0, 6.0))
+
+    # Namespaced Collada DAE ignoring non-POSITION sources
+    dae = tmp_path / "mesh.dae"
+    dae.write_text(
+        """<COLLADA xmlns="http://www.collada.org/2005/11/COLLADASchema">
+          <library_geometries><geometry id="g"><mesh>
+            <source id="pos-src"><float_array id="p" count="6">0 0 -1 2 4 3</float_array></source>
+            <source id="nrm-src"><float_array id="n" count="6">100 0 0 0 0 0</float_array></source>
+            <vertices id="v"><input semantic="POSITION" source="#pos-src"/></vertices>
+          </mesh></geometry></library_geometries>
+        </COLLADA>""",
+        encoding="utf-8",
+    )
+    assert mesh_local_aabb(dae) == pytest.approx((0.0, 2.0, 0.0, 4.0, -1.0, 3.0))
